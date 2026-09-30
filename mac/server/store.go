@@ -109,7 +109,8 @@ func OpenStore(dsn string, log *slog.Logger) (*Store, error) {
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("连不上数据库（请先执行 server/schema.sql 并检查 DB_* 环境变量）: %w", err)
+		return nil, fmt.Errorf("连不上数据库（确认已执行 server/schema.sql 建库、"+
+			"按 server/README.md 的部署步骤建好应用账号，并检查 DB_* 环境变量）: %w", err)
 	}
 	return &Store{db: db, log: log}, nil
 }

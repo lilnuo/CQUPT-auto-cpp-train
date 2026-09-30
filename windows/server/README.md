@@ -29,14 +29,38 @@ HTTP 立刻返回任务 id，客户端拿 id 轮询进度。用户体感是「�
 
 需要 MySQL 8.0+（用的 `SKIP LOCKED`、`NOW(3)`、递归 CTE 都是 8.0 起才有的）。
 
+**第一步：建库建表**
+
 ```bash
 mysql -u root -p < server/schema.sql
 ```
 
-这会建 `cqupt_train` 库、三张表，以及应用账号 `cqupt_app`（**只给 DML 权限，不给 DDL**）。
+这会建 `cqupt_train` 库和三张表。它**不建应用账号**，理由见下面那个引用块。
+
+**第二步：自己建应用账号并授权**（把 `<口令>` 换成你自己定的口令）
+
+```sql
+CREATE USER 'cqupt_app'@'localhost' IDENTIFIED BY '<口令>';
+GRANT SELECT, INSERT, UPDATE, DELETE ON cqupt_train.* TO 'cqupt_app'@'localhost';
+FLUSH PRIVILEGES;
+```
 
 用应用账号连的原因：万一存在 SQL 注入，攻击者也改不了表结构、删不掉库。
+所以只给 DML（`SELECT / INSERT / UPDATE / DELETE`），不给 DDL。
 代价是以后改 schema 必须用 root 手动执行——这笔交换划算。
+
+> **为什么建号语句不在 `schema.sql` 里**：建号必然要写一句口令明文，而仓库是公开的。
+> **写在仓库里的固定口令等于没有口令**，只是看起来有。所以这一步挪给使用者自己做——
+> 仓库里 `grep` 不到任何可用凭据。建完号记得把口令写进 `DB_PASSWORD`（下一节）。
+>
+> **已经按旧版建过号的库要注意一个坑**：`CREATE USER IF NOT EXISTS` 对**已存在**的账号
+> 是幂等的 no-op——只出一条 warning，后面的 `IDENTIFIED BY` 直接被忽略，不改密码、
+> 不改认证方式（依据 MySQL 8.4 手册 CREATE USER 节）。所以**重跑 `schema.sql` 是换不掉
+> 旧口令的**，必须显式执行：
+>
+> ```sql
+> ALTER USER 'cqupt_app'@'localhost' IDENTIFIED BY '<新口令>';
+> ```
 
 ---
 
@@ -50,7 +74,7 @@ mysql -u root -p < server/schema.sql
 | `TASK_SECRET` | ✅ | — | 任务密码的加密密钥（AES-256-GCM），**至少 32 字符** |
 | `SERVER_ADDR` | | `127.0.0.1:8080` | HTTP 监听地址 |
 | `DB_USER` | | `cqupt_app` | |
-| `DB_PASSWORD` | | `cqupt_app_dev` | |
+| `DB_PASSWORD` | ✅ | — | 数据库应用账号的口令（**没有默认值**，就是上一节建号时你设的那个） |
 | `DB_HOST` | | `127.0.0.1` | |
 | `DB_PORT` | | `3306` | |
 | `DB_NAME` | | `cqupt_train` | |
@@ -81,8 +105,21 @@ openssl rand -base64 36
 
 ```bash
 export TASK_SECRET="$(openssl rand -base64 36)"
+export DB_PASSWORD="上一节建号时你设的那个口令"
 go run ./server
 ```
+
+也可以把配置写进当前目录的 `server.env`（启动时按 `server.env` → `.env.server` → `.env`
+的顺序找，**用第一个存在的那个**；文件存在但解析失败会直接报错退出，不会静默跳过）：
+
+```ini
+TASK_SECRET=至少32字符的随机串
+DB_PASSWORD=上一节建号时你设的那个口令
+```
+
+> Windows 上用记事本另存为 **UTF-8 无 BOM**。别用 PowerShell 5.1 的
+> `Out-File -Encoding utf8`——它会写进 UTF-8 BOM，而 `godotenv` 解析首行会直接报
+> `unexpected character "»" in variable name`。
 
 或编译成二进制：
 
@@ -229,11 +266,11 @@ FOR UPDATE SKIP LOCKED
 4. **进度页没有鉴权**，且默认只监听 `127.0.0.1`。要对外暴露必须先加认证，
    否则任何人都能看到所有学号与错误信息。
 5. **数据库层不做级联删除**（有意不建外键）。删任务时要自己先清 `task_results` 与 `task_events`。
-6. **`schema.sql` 里给应用账号设的默认口令是弱口令**，而且它就写在仓库里。
-   本机开发无所谓（只监听 `127.0.0.1`、账号只有 DML 权限），
-   但只要这个服务要放到别处跑，它就是一个公开的数据库口令。
-   服务启动时若检测到仍在使用默认口令会打一条 `WARN` 提示；
-   正式部署请先改口令并同步更新 `DB_PASSWORD`。
+6. **不复核数据库口令的强度。** 建号语句已经移出仓库（口令由使用者自己定，
+   仓库里不再有任何默认口令），但程序只能要求 `DB_PASSWORD` **非空**，
+   判断不了你设的是不是弱口令。另外建议账号始终保持 `@'localhost'` 且只给 DML——
+   注意 MySQL 是按**来源 IP** 判 `@localhost` 的，一旦做了 SSH / NAT 端口转发，
+   来源看起来仍是 `127.0.0.1`，这层限制就会失效。
 
 ---
 
@@ -248,7 +285,7 @@ go test ./server/
 队列语义的测试**连真库**（默认跳过，不配 DSN 就不跑）：
 
 ```bash
-CQUPT_TEST_DSN='cqupt_app:cqupt_app_dev@tcp(127.0.0.1:3306)/cqupt_train?parseTime=true&loc=Local&charset=utf8mb4' \
+CQUPT_TEST_DSN='cqupt_app:改成你的口令@tcp(127.0.0.1:3306)/cqupt_train?parseTime=true&loc=Local&charset=utf8mb4' \
   go test ./server/ -v
 ```
 

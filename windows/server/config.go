@@ -53,22 +53,21 @@ type Config struct {
 	TaskMaxRuntime time.Duration
 }
 
-// defaultDevDBPassword 是 schema.sql 里给应用账号设的开发口令。
-//
-// 写在这里是为了让 main 能识别出"还在用默认口令"，从而打一条告警——
-// 它明晃晃地躺在仓库里，本地开发无所谓，部署到别处就是一个公开的数据库口令。
-const defaultDevDBPassword = "cqupt_app_dev"
-
 // LoadConfig 从环境变量读配置，缺必填项就直接报错。
 //
 // 服务端和 CLI 在这一点上态度不同：CLI 缺配置可以交互式问用户，
 // 服务端没有任何人可问，所以只能**启动时就报错退出**。
 // 带着半截配置跑起来的服务，比直接起不来更危险——它会在半夜某个请求上才暴露问题。
+//
+// DB_PASSWORD **没有默认值，也不该有**。这里以前默认的就是 schema.sql 里建号用的
+// 那个口令，于是"不配也能跑"——但那个口令写在公开仓库里，**写在仓库里的固定口令
+// 等于没有口令**，只是看起来有。所以建号与授权语句已经一并挪出 schema.sql，
+// 改由使用者在部署时自己执行（见 server/README.md 的部署步骤）。
 func LoadConfig(getenv func(string) string) (Config, error) {
 	c := Config{
 		Addr:               envOr(getenv, "SERVER_ADDR", "127.0.0.1:8080"),
 		DBUser:             envOr(getenv, "DB_USER", "cqupt_app"),
-		DBPassword:         envOr(getenv, "DB_PASSWORD", defaultDevDBPassword),
+		DBPassword:         strings.TrimSpace(getenv("DB_PASSWORD")),
 		DBHost:             envOr(getenv, "DB_HOST", "127.0.0.1"),
 		DBPort:             envOr(getenv, "DB_PORT", "3306"),
 		DBName:             envOr(getenv, "DB_NAME", "cqupt_train"),
@@ -85,6 +84,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if len(c.TaskSecret) < 32 {
 		return c, fmt.Errorf("TASK_SECRET 太短（%d 字符），至少需要 32 字符", len(c.TaskSecret))
+	}
+	if c.DBPassword == "" {
+		return c, errors.New("缺少环境变量 DB_PASSWORD：数据库应用账号的口令必须显式配置，" +
+			"仓库里不提供任何默认口令（建号与授权语句见 server/README.md 的部署步骤）")
 	}
 	if c.WorkerID == "" {
 		// 用主机名 + 进程号区分同一台机器上的多个进程；

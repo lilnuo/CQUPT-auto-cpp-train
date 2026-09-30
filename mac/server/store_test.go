@@ -33,8 +33,8 @@ import (
 //      测的是假实现有没有照着我的假设走，不是 MySQL 会不会那么做。
 //      所以这拨测试连真库，默认跳过，设了 CQUPT_TEST_DSN 就跑。
 //
-//      本机执行：
-//        CQUPT_TEST_DSN='cqupt_app:cqupt_app_dev@tcp(127.0.0.1:3306)/cqupt_train?parseTime=true&loc=Local&charset=utf8mb4' \
+//      本机执行（口令换成你自己建号时设的那个）：
+//        CQUPT_TEST_DSN='cqupt_app:改成你的口令@tcp(127.0.0.1:3306)/cqupt_train?parseTime=true&loc=Local&charset=utf8mb4' \
 //          go test ./server/ -v
 // ============================================================================
 
@@ -746,7 +746,10 @@ func fakeEnv(kv map[string]string) func(string) string {
 }
 
 func TestLoadConfigDefaultsAndValid(t *testing.T) {
-	cfg, err := LoadConfig(fakeEnv(map[string]string{"TASK_SECRET": strings.Repeat("s", 32)}))
+	cfg, err := LoadConfig(fakeEnv(map[string]string{
+		"TASK_SECRET": strings.Repeat("s", 32),
+		"DB_PASSWORD": "pw-for-test",
+	}))
 	if err != nil {
 		t.Fatalf("合法配置不应报错: %v", err)
 	}
@@ -791,11 +794,27 @@ func TestLoadConfigRejectsShortSecret(t *testing.T) {
 	}
 }
 
+// TestLoadConfigRejectsMissingDBPassword 验"仓库里不留数据库口令"。
+//
+// 以前 DB_PASSWORD 有一个默认值，而那个值就是 schema.sql 里建号用的口令，
+// 于是不配也能起来——那个口令是写在公开仓库里的，等于没有口令、只是看起来有。
+// 现在默认值删了，没配就启动失败（建号语句也一并挪出了 schema.sql）。
+func TestLoadConfigRejectsMissingDBPassword(t *testing.T) {
+	_, err := LoadConfig(fakeEnv(map[string]string{"TASK_SECRET": strings.Repeat("s", 32)}))
+	if err == nil {
+		t.Fatal("缺少 DB_PASSWORD 时必须启动失败——不能退回任何内置默认口令")
+	}
+	if !strings.Contains(err.Error(), "DB_PASSWORD") {
+		t.Errorf("错误信息要指名道姓说缺哪个变量，实际 %q", err.Error())
+	}
+}
+
 // TestLoadConfigRejectsLockTimeoutTooShort 验那个很容易配错、后果又很隐蔽的约束。
 // 锁超时 <= 任务超时的话，还在正常执行的任务会被当成僵死任务抢走重跑。
 func TestLoadConfigRejectsLockTimeoutTooShort(t *testing.T) {
 	_, err := LoadConfig(fakeEnv(map[string]string{
 		"TASK_SECRET":      strings.Repeat("s", 32),
+		"DB_PASSWORD":      "pw-for-test",
 		"LOCK_TIMEOUT":     "5m",
 		"TASK_MAX_RUNTIME": "15m",
 	}))

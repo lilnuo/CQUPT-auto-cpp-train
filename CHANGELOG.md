@@ -9,6 +9,53 @@
 
 ---
 
+## v1.3.1（2026-09-30）
+
+**修复：仓库里不再留任何数据库凭据。** 命令行用法、服务模式接口、刷题逻辑**全都没变**；变的只有一件事——**服务端怎么拿到数据库口令**。
+
+### 修复
+
+1. **`schema.sql` 不再建应用账号。**
+   它原本会用一句写死的口令建号（`CREATE USER ... IDENTIFIED BY '...'`），而本仓库是公开的——
+   **写在仓库里的固定口令等于没有口令**，只是看起来有。现在 `CREATE USER` / `GRANT` / `FLUSH`
+   三行移出，由使用者在部署时自己执行（命令与注意事项见 `server/README.md` 的部署步骤）。
+   建库建表照旧一条命令跑完。
+
+2. **`DB_PASSWORD` 变成必填项，不再有默认值。**
+   以前它的缺省值就是 `schema.sql` 里那个口令，于是**不写 `server.env` 里的这一行也能启动**——
+   这是最隐蔽的一条。现在那个常量已删除，配置为空就直接启动失败，并指名缺的是哪个变量
+   （与 `TASK_SECRET` 的处理保持一致）。
+   连带删掉了 `main.go` 里「检测到还在用默认口令就打 WARN」那段：它拦不住什么，
+   却等于长期敞着一个公开凭据。
+
+3. **迁移提醒：重跑 `schema.sql` 换不掉旧口令。**
+   `CREATE USER IF NOT EXISTS` 对**已存在**的账号是幂等的 no-op（只出一条 warning，
+   `IDENTIFIED BY` 被直接忽略），所以按旧版建过号的库必须显式执行：
+   ```sql
+   ALTER USER 'cqupt_app'@'localhost' IDENTIFIED BY '<新口令>';
+   ```
+   然后同步更新 `server.env` 的 `DB_PASSWORD` 与 `CQUPT_TEST_DSN`。
+
+### 其它
+
+- 三处 DSN 示例（根 README、`server/README.md`、`server/store_test.go` 顶部注释）里的口令改成占位符。
+- `server/README.md`：部署步骤拆成「建库建表」+「自己建号授权」两步；补上 `server.env` 的查找顺序
+  （`server.env` → `.env.server` → `.env`，用第一个存在的那个）；已知限制第 6 条从「弱口令」改成
+  「程序不复核口令强度」+ 一条容易忽略的边界：MySQL 按**来源 IP** 判 `@'localhost'`，
+  做了 SSH / NAT 端口转发后来源仍是 `127.0.0.1`，这层限制会失效。
+- 顺手修掉根 README 服务模式里一个**并不存在的环境变量名** `DB_DSN_USER`（正确的名字是 `DB_USER`）。
+
+### 测试
+
+- 新增 `TestLoadConfigRejectsMissingDBPassword`（缺 `DB_PASSWORD` 必须启动失败）；
+  两处原先依赖默认口令的用例补上该变量。
+- **6 个测试文件 / 90 个测试函数 / 152 个用例，全部通过**
+  （`ai` 12 · `config` 11 · 根 3 · `server` 40 · `train/preflight` 10 · `train` 14）。
+- 手工验证两条路径：缺 `DB_PASSWORD` → 启动即失败并指名变量；配齐后 → 走到数据库连接一步
+  （本机没启动 MySQL 时给出明确提示，而不是含混的报错）。
+
+---
+
 ## v1.3.0（2026-09-25）
 
 **服务化版本**。命令行用法与 v1.2.0 **完全一致**（`go run .` / `go run . -mode=progap` 行为不变），新增一条 HTTP 服务入口；另外修掉两个「**静默的错误答案**」类问题——它们都不报错，但结果是错的。

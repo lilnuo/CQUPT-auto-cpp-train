@@ -1,6 +1,6 @@
 # 重庆邮电大学程序设计平台自动刷题脚本
 
-> **版本：v1.3.0（2026-09-25）** ｜ **平台：macOS** ｜ 更新日志见根目录 [CHANGELOG.md](../CHANGELOG.md)
+> **版本：v1.3.1（2026-09-30）** ｜ **平台：macOS** ｜ 更新日志见根目录 [CHANGELOG.md](../CHANGELOG.md)
 
 > ⚠️ **仅限个人学习交流，严禁用于任何盈利目的**；使用风险自负（详见根目录 [README](../README.md) 的免责声明）。
 > ⭐ 觉得好用的话，欢迎给仓库点个 **Star**。
@@ -21,6 +21,8 @@
 **v1.2.0 新增**：提交前后各读一次页面总分，差值即该题得分；没得分可按策略重答（同页重填，程序题重新打开题目页）。次数用尽仍不得分的题记入 `wrong_answers.md`。
 
 **v1.3.0 新增**：可选的**服务模式**（`go run ./server`，MySQL 队列 + 后台 worker + 进度页），命令行用法完全没变；另外启动浏览器前会先检查 profile / 调试端口是否被另一个 Chrome 占着，占着就直接报错，不再"想办法连上"（那条路会连到别人的浏览器，把 WAF 绕过的前提破坏掉，且**不报错**）。详见下方「服务模式」。
+
+**v1.3.1 变更**：`schema.sql` **不再建应用账号**（建号要带口令明文，而仓库是公开的），改由你自己建号设口令；`DB_PASSWORD` 因此变成**必填项**。命令行与服务模式接口都没变。
 
 ## 前置条件
 
@@ -84,13 +86,30 @@ tools/         # 排查用的小工具（cdpdiag / aitest / attachtest / logindu
 一个 profile、一个调试端口，所以一台机器上并发不了，想让多个人提交任务就得排队。
 
 ```bash
-mysql -uroot -p < server/schema.sql     # 建表 + 建只给 DML 权限的应用账号
+# 1) 建库建表（只需一次）
+mysql -uroot -p < server/schema.sql
+
+# 2) 自己建应用账号并授权（口令自己定；仓库里不提供默认口令）
+mysql -uroot -p -e "CREATE USER 'cqupt_app'@'localhost' IDENTIFIED BY '你的口令';
+  GRANT SELECT, INSERT, UPDATE, DELETE ON cqupt_train.* TO 'cqupt_app'@'localhost';"
+
+# 3) 写服务端配置（与 CLI 的 .env 分开）
 cat > server.env <<'EOF'
 TASK_SECRET=至少32个字符的随机串（openssl rand -hex 32）
-DB_PASSWORD=改成你自己的口令
+DB_USER=cqupt_app
+DB_PASSWORD=第 2 步你设的那个口令
 EOF
+
 go run ./server                         # 默认监听 127.0.0.1:8080
 ```
+
+> **为什么建号语句不在 `schema.sql` 里**：建号必然要带一句口令明文，而仓库是公开的——
+> 写在仓库里的固定口令等于没有口令，只是看起来有。所以这一步留给你自己做。
+> `DB_PASSWORD` 因此是**必填项**，没有默认值。
+>
+> 已经按 v1.3.0 建过号的库注意：`CREATE USER IF NOT EXISTS` 是幂等 no-op，
+> **重跑 `schema.sql` 换不掉旧口令**，得用
+> `ALTER USER 'cqupt_app'@'localhost' IDENTIFIED BY '<新口令>';`
 
 提交任务用 `POST /api/tasks`，进度页在 `GET /`。完整的接口表、配置项、
 可靠性机制（重试退避 / 续租心跳 / 僵死回收 / 优雅退出）与已知限制见 [`server/README.md`](./server/README.md)。

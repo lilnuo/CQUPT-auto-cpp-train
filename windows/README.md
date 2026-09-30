@@ -1,6 +1,6 @@
 # 重庆邮电大学程序设计平台自动刷题脚本（Windows 11 + Chrome 版）
 
-> **版本：v1.3.0（2026-09-25）** ｜ **平台：Windows 11** ｜ 更新日志见根目录 [CHANGELOG.md](../CHANGELOG.md)
+> **版本：v1.3.1（2026-09-30）** ｜ **平台：Windows 11** ｜ 更新日志见根目录 [CHANGELOG.md](../CHANGELOG.md)
 
 > ⚠️ **仅限个人学习交流，严禁用于任何盈利目的**；使用风险自负（详见根目录 [README](../README.md) 的免责声明）。
 > ⭐ 觉得好用的话，欢迎给仓库点个 **Star**。
@@ -66,6 +66,8 @@ go run . -prompts-init
 
 **v1.3.0 新增**：可选的**服务模式**（`go run ./server`，MySQL 队列 + 后台 worker + 进度页），命令行用法完全没变；另外启动浏览器前会先检查 profile / 调试端口是否被另一个 Chrome 占着，占着就直接报错，不再"想办法连上"（那条路会连到别人的浏览器，把 WAF 绕过的前提破坏掉，且**不报错**）。详见下方「服务模式」。
 
+**v1.3.1 变更**：`schema.sql` **不再建应用账号**（建号要带口令明文，而仓库是公开的），改由你自己建号设口令；`DB_PASSWORD` 因此变成**必填项**。命令行与服务模式接口都没变。
+
 ## 三、⚠️ Windows 上的重要注意事项
 
 1. **运行前请先关闭所有已打开的 Chrome 窗口**。Windows 上如果 Chrome 已经在跑，新启动的进程可能把网址丢给已有实例，导致调试端口没开、脚本连不上浏览器。
@@ -108,17 +110,29 @@ tools/         # 排查用的小工具（cdpdiag / aitest / attachtest / logindu
 一个 profile、一个调试端口，所以一台机器上并发不了，想让多个人提交任务就得排队。
 
 ```powershell
-# 1) 准备数据库（需要本机有 MySQL；建表 + 建只给 DML 权限的应用账号）
+# 1) 建库建表（需要本机有 MySQL，只需一次）
 Get-Content server\schema.sql | mysql -uroot -p
 
-# 2) 写服务端配置：用记事本新建 server.env（与 .env 分开，含密钥与数据库口令），写入两行：
+# 2) 自己建应用账号并授权（口令自己定；仓库里不提供默认口令）
+mysql -uroot -p -e "CREATE USER 'cqupt_app'@'localhost' IDENTIFIED BY '你的口令'; GRANT SELECT, INSERT, UPDATE, DELETE ON cqupt_train.* TO 'cqupt_app'@'localhost';"
+
+# 3) 写服务端配置：用记事本新建 server.env（与 .env 分开，含密钥与数据库口令）：
 #      TASK_SECRET=至少32个字符的随机串
-#      DB_PASSWORD=你自己的口令
+#      DB_USER=cqupt_app
+#      DB_PASSWORD=第 2 步你设的那个口令
 notepad server.env
 
-# 3) 起服务（默认监听 127.0.0.1:8080）
+# 4) 起服务（默认监听 127.0.0.1:8080）
 go run ./server
 ```
+
+> **为什么建号语句不在 `schema.sql` 里**：建号必然要带一句口令明文，而仓库是公开的——
+> 写在仓库里的固定口令等于没有口令，只是看起来有。所以这一步留给你自己做。
+> `DB_PASSWORD` 因此是**必填项**，不写就直接启动失败。
+>
+> 已经按 v1.3.0 建过号的库注意：`CREATE USER IF NOT EXISTS` 是幂等 no-op，
+> **重跑 `schema.sql` 换不掉旧口令**，得执行
+> `ALTER USER 'cqupt_app'@'localhost' IDENTIFIED BY '<新口令>';`
 
 > ⚠️ 别用 `Out-File -Encoding utf8` 生成 `server.env`：Windows PowerShell 5.1 会写进
 > UTF-8 **BOM**，godotenv 解析首行时直接报错。v1.3.0 起这种情况会被明确报出来

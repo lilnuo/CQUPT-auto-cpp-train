@@ -175,14 +175,16 @@ CREATE TABLE task_events (
   COMMENT='任务进度事件';
 
 -- ---------------------------------------------------------------------------
--- 应用账号：只给 DML 权限，不给 DDL
+-- 应用账号：这里**故意不建**，请自己在部署时创建
 --
--- 为什么不直接用 root：应用账号只需要增删改查。收回建表/删表权限之后，
--- 就算应用里存在 SQL 注入，攻击者也改不了表结构、删不掉库。
--- 代价是以后改 schema 必须用 root 手动执行，这是一笔划算的交换。
+-- 为什么不在仓库里建：建号语句里必然带着一句口令明文，而仓库是公开的。
+-- **一个写在仓库里的固定口令等于没有口令**，只是看起来有——所以这一步被移出
+-- schema.sql，口令由你自己定，命令见 server/README.md 的部署步骤。
+--
+-- 建号时应当只给 DML 权限、不给 DDL：
+--   应用只需要增删改查。收回建表/删表权限之后，就算应用里存在 SQL 注入，
+--   攻击者也改不了表结构、删不掉库。
+--   代价是以后改 schema 必须用 root 手动执行，这是一笔划算的交换。
 -- ---------------------------------------------------------------------------
-CREATE USER IF NOT EXISTS 'cqupt_app'@'localhost' IDENTIFIED BY 'cqupt_app_dev';
-GRANT SELECT, INSERT, UPDATE, DELETE ON cqupt_train.* TO 'cqupt_app'@'localhost';
-FLUSH PRIVILEGES;
 
-SELECT '✅ cqupt_train 建库完成，应用账号 cqupt_app 已授权（仅 DML）' AS result;
+SELECT '✅ cqupt_train 建库建表完成；应用账号请按 server/README.md 的部署步骤自行创建' AS result;

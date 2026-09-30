@@ -4,9 +4,12 @@
 
 一个能**自动登录 + 自动做题 + 回读得分 + 答错重试**的脚本：启动浏览器 → 过 WAF → OCR 识别验证码登录 → 选作业卡 → 逐题 AI 作答 → 自动提交 → 读回分数，没得分就换思路重答。
 
-当前版本：**v1.3.0**（见 [VERSION](./VERSION) / [CHANGELOG.md](./CHANGELOG.md)）
+当前版本：**v1.3.1**（见 [VERSION](./VERSION) / [CHANGELOG.md](./CHANGELOG.md)）
 
 > v1.3.0 新增**可选的服务模式**：命令行用法没变，另提供一条 HTTP 服务入口（MySQL 队列 + 后台 worker + 进度页），适合「多个人提交任务、机器排队慢慢刷」。见下方[服务模式](#服务模式可选v130-新增)。
+>
+> v1.3.1：`schema.sql` 不再建应用账号，改由你自己建号设口令（`DB_PASSWORD` 因此变成**必填项**）。
+> 理由一句话：仓库是公开的，**写在仓库里的固定口令等于没有口令**。命令行与服务模式接口都没变。
 
 ---
 
@@ -159,20 +162,32 @@ go run .
 也不知道自己排在第几位。
 
 ```bash
-# 1) 准备数据库（建表 + 建只给 DML 权限的应用账号）
+# 1) 建库建表（只需一次）
 mysql -uroot -p < server/schema.sql
 
-# 2) 配置服务端环境（与 CLI 的 .env 分开，含密钥与数据库口令）
+# 2) 自己建应用账号并授权（口令自己定；仓库里不提供默认口令）
+mysql -uroot -p -e "CREATE USER 'cqupt_app'@'localhost' IDENTIFIED BY '你的口令';
+  GRANT SELECT, INSERT, UPDATE, DELETE ON cqupt_train.* TO 'cqupt_app'@'localhost';"
+
+# 3) 配置服务端环境（与 CLI 的 .env 分开，含密钥与数据库口令）
 cat > server.env <<'EOF'
 TASK_SECRET=至少32个字符的随机串，用 openssl rand -hex 32 生成
-DB_DSN_USER=cqupt_app
-DB_PASSWORD=改成你自己的口令
+DB_USER=cqupt_app
+DB_PASSWORD=第 2 步你设的那个口令
 EOF
 # 完整变量表见 server/README.md
 
-# 3) 起服务
+# 4) 起服务
 go run ./server
 ```
+
+> **为什么建号语句不在 `schema.sql` 里**：建号必然要带一句口令明文，而仓库是公开的——
+> 写在仓库里的固定口令等于没有口令，只是看起来有。所以这一步留给你自己做，
+> 顺手把口令写进第 3 步的 `DB_PASSWORD`（**必填，没有默认值**）。
+>
+> 已经按 v1.3.0 建过号的库要注意：`CREATE USER IF NOT EXISTS` 对已存在的账号是幂等
+> no-op（只出 warning，`IDENTIFIED BY` 被忽略），所以**重跑 `schema.sql` 换不掉旧口令**，
+> 得用 `ALTER USER 'cqupt_app'@'localhost' IDENTIFIED BY '<新口令>';`
 
 | 接口 | 作用 |
 |------|------|
