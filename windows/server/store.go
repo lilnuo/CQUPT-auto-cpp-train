@@ -285,6 +285,7 @@ func (s *Store) ClaimTask(ctx context.Context, workerID string) (*Task, error) {
 	                  locked_by = ?,
 	                  locked_at = NOW(3),
 	                  started_at = COALESCE(started_at, NOW(3)),
+	                  question_done = 0,
 	                  try_count = try_count + 1
 	              WHERE id = ?`
 	if _, err := tx.ExecContext(ctx, take, workerID, id); err != nil {
