@@ -9,6 +9,41 @@
 
 ---
 
+## v1.4.0（2026-12-19）
+
+**结构重构与稳定性修复版本**：将原 `mac/` 与 `windows/` 两套平行目录合并为**仓库根目录单一 Go 模块**，消除双目录同步维护成本；同时修复上下文取消透传、重答反馈闭环、AI 超时与队列状态一致性四类问题。
+
+### 结构调整：单一主代码库
+
+- **合并 `mac/` 与 `windows/` 为根目录单一模块**：所有平台共用根目录同一份 `main.go`、`train/`、`config/`、`ai/`、`ocr/`、`server/`、`tools/`，不再需要改一处同步两处。
+- **跨平台差异单一来源**：Chrome / Python 路径探测与平台相关逻辑统一收敛在 `config/env.go`（按 `runtime.GOOS` 分支）与 `train/preflight.go`。
+- **文档与配置模板统一**：合并 `mac/README.md`、`windows/README.md` 与根 `README.md`，保留 macOS / Linux 与 Windows 的完整安装与避坑指南；合并 `.env.example` 与 `.gitignore`，更新 `VERSION` 至 `v1.4.0`。
+
+### 修复
+
+1. **上下文取消透传与可中断等待（`train/api.go`、`train/train.go`、`train/progap.go`）**
+   - 将 `train.Run` 传入的 `ctx` 完整透传至 `runQuiz` / `runProgap`、`launchHumanChrome` 与 `chromedp.NewRemoteAllocator`，并将轮询与 WAF 等待路径替换为可响应取消的 `sleepCtx`，确保服务端任务超时或心跳丢锁后能立刻中止浏览器执行。
+   - 补齐 `runProgap` 缺失的 `EventLoginOK` 与 `EventAssignmentIn` 进度事件上报。
+2. **重答反馈闭环与结果记账（`train/train.go`、`train/progap.go`、`ai/ai.go`）**
+   - 选择/填空题重答时附带上次未得分答案；程序片段编程题重答时附带上次提交答案与判题回显。
+   - 修复 `ai.withRetryHint` 仅拼接首个提示的问题，改为拼接全部非空提示。
+   - 为 `solveQuizItem` 与 `progapAnswerOne` 的中途出错出口补齐 `noteResult` 记录；修复 `solveLoop` 在 `finished == true` 时误用 `continue` 未提前返回的问题。
+3. **稳定性与资源清理（`ai/ai.go`、`train/train.go`）**
+   - 为 `ai.generate` 增加 90 秒默认超时（`DefaultTimeout`）。
+   - 将裸 `chromedp.Run` 统一替换为带 panic 捕获的 `safeRun`。
+   - 验证码 OCR 失败时在 `MaxLoginTry` 次数内刷新重试后再退回人工登录，并在识别完成后清理临时验证码图片。
+4. **服务端队列与状态一致性（`server/store.go`、`server/worker.go`）**
+   - `ClaimTask` 领取任务时重置 `question_done = 0`，避免任务重试或僵死回收后已完成题数累加超过 `num`。
+   - `ReleaseForRetry` 遇到非 `ErrLockLost` 错误时，兜底调用 `w.finish` 写入终态，避免任务滞留在 `running`。
+
+### 测试
+
+- 新增 `TestWithRetryHint` 多提示拼接用例、`TestRunRespectsCanceledContext` 与 `TestSleepCtxReturnsImmediatelyOnCancel`。
+- **6 个测试文件 / 92 个测试函数 / 154 个用例**（`main` 3 · `ai` 12 · `config` 11 · `server` 40 · `train/preflight` 10 · `train` 16）：`go test -race ./...` 全部通过（未提供 `CQUPT_TEST_DSN` 时 14 个数据库用例默认跳过，0 FAIL）。
+- 验证：`go vet ./...` 干净，macOS (`darwin/arm64`) / Windows (`windows/amd64`) / Linux (`linux/amd64`) 三平台交叉编译均通过。
+
+---
+
 ## v1.3.1（2026-09-30）
 
 **修复：仓库里不再留任何数据库凭据。** 命令行用法、服务模式接口、刷题逻辑**全都没变**；变的只有一件事——**服务端怎么拿到数据库口令**。
@@ -186,4 +221,4 @@
 
 ---
 
-> 维护提示：每次改完代码，记得同时更新 `mac/` 与 `windows/` 两处的相同逻辑、在这里加一条记录、并把 `VERSION` 升一位，最后打 git tag（如 `v1.1.0`）。
+> 维护提示：每次改完代码，记得在这里加一条记录、更新 `VERSION`，并打上对应的 git tag（如 `v1.4.0`）。

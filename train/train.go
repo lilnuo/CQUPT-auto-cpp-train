@@ -30,11 +30,26 @@ var stdin = bufio.NewReader(os.Stdin)
 // 原生启动 Chrome（不附加任何自动化连接）→ 等 WAF 挑战自动通过 → 再附加 chromedp。
 //
 // 本函数不再是入口：对外的入口是 api.go 里的 Run。
-func runQuiz(username, password string, num int, dump bool) (int, error) {
+// sleepCtx 在等待期间响应 ctx 取消，避免超时或丢锁后仍卡在 time.Sleep 上。
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func runQuiz(parentCtx context.Context, username, password string, num int, dump bool) (int, error) {
 	if cdp := config.C.CDPURL; cdp != "" {
 		// 高级模式：接入你自己已打开并登录的浏览器（需开启远程调试端口）
 		slog.Info("已接入远程浏览器，假设已登录，跳过自动登录", "url", cdp)
-		alloctx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), cdp)
+		alloctx, cancelAlloc := chromedp.NewRemoteAllocator(parentCtx, cdp)
 		defer cancelAlloc()
 		ctx, cancelCtx := chromedp.NewContext(alloctx)
 		defer cancelCtx()
@@ -44,7 +59,7 @@ func runQuiz(username, password string, num int, dump bool) (int, error) {
 	// 1) 原生启动 Chrome：启动参数打开登录页的那个标签页全程无任何 CDP 附加，
 	//    对 WAF 而言与真人打开无异，挑战可以自动通过。
 	//    同时从 stderr 读取浏览器级 WebSocket 地址（"DevTools listening on ws://..."）。
-	chromeCmd, browserWS, err := launchHumanChrome(config.C.CDPPort, config.UserDataDir(), config.URLLogin)
+	chromeCmd, browserWS, err := launchHumanChrome(parentCtx, config.C.CDPPort, config.UserDataDir(), config.URLLogin)
 	if err != nil {
 		return 0, err
 	}
@@ -56,7 +71,7 @@ func runQuiz(username, password string, num int, dump bool) (int, error) {
 	// 到这里的 browserWS 一定非空：launchHumanChrome 读不到调试地址就直接报错了。
 	// （旧版本会退回 http://127.0.0.1:port 兜底，那条路会接管到别人的浏览器、
 	//   静默破坏 WAF 绕过的前提，已去掉。）
-	alloctx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), browserWS)
+	alloctx, cancelAlloc := chromedp.NewRemoteAllocator(parentCtx, browserWS)
 	defer cancelAlloc()
 
 	// 2) 立刻在一个【新标签页】建立 CDP 连接：连接在启动窗口期建立后会长期保持，
@@ -71,7 +86,9 @@ func runQuiz(username, password string, num int, dump bool) (int, error) {
 	// 3) 固定等待：原生标签页无 CDP 干扰，挑战一般 10~15 秒内自动完成
 	slog.Info("等待 WAF 挑战自动通过（原生标签页无干扰加载中）",
 		"约", config.WaitWAFChallenge.String())
-	time.Sleep(config.WaitWAFChallenge)
+	if !sleepCtx(ctx, config.WaitWAFChallenge) {
+		return 0, ctx.Err()
+	}
 
 	// 4) 我们的标签页导航到登录页：此时浏览器内已有合法 WAF cookie，
 	//    服务器直接返回真实页面、不再下发挑战，也就不会触发 CDP 检测。
@@ -119,9 +136,14 @@ func ensureLoginPage(ctx context.Context) error {
 			slog.Info("登录页就绪", "title", title, "len", l)
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		slog.Warn("登录页内容异常，挑战可能仍在进行，稍后重试",
 			"len", l, "title", title, "err", err, "第几次", i, "共", config.MaxLoginNavRetry)
-		time.Sleep(config.WaitLoginNavRetry)
+		if !sleepCtx(ctx, config.WaitLoginNavRetry) {
+			return ctx.Err()
+		}
 	}
 	return fmt.Errorf("多次尝试后登录页仍不可用：WAF 挑战可能未通过，请重试")
 }
@@ -136,6 +158,9 @@ func solveLoop(ctx context.Context, num int, dump bool) (int, error) {
 
 	total := 0
 	for i := 0; i < num; i++ {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
 		switch detectMode(ctx) {
 		case "code":
 			s, finished, err := solveCode(ctx)
@@ -145,7 +170,7 @@ func solveLoop(ctx context.Context, num int, dump bool) (int, error) {
 			}
 			if finished {
 				slog.Info("题目已全部完成，提前结束")
-				continue
+				return total, nil
 			}
 			total += s
 		case "quiz":
@@ -222,7 +247,9 @@ func enterAssignment(ctx, alloctx context.Context) (context.Context, context.Can
 			found = true
 			break
 		}
-		time.Sleep(config.PollAssignmentTick)
+		if !sleepCtx(ctx, config.PollAssignmentTick) {
+			return nil, nil, ctx.Err()
+		}
 	}
 	if !found {
 		return nil, nil, fmt.Errorf("主页上没有找到任何'进入作业'按钮（可能页面未渲染，可 go run . -dump 查看）")
@@ -266,7 +293,9 @@ func enterAssignment(ctx, alloctx context.Context) (context.Context, context.Can
 
 	// 等结果：同页跳转（URL 变化）或新开标签页（出现新 target）
 	for i := 0; i < config.PollAssignResultMax; i++ {
-		time.Sleep(config.PollAssignResultTick)
+		if !sleepCtx(ctx, config.PollAssignResultTick) {
+			return nil, nil, ctx.Err()
+		}
 
 		// 情况 1：同页跳转
 		var nowHref string
@@ -305,7 +334,7 @@ func enterAssignment(ctx, alloctx context.Context) (context.Context, context.Can
 //
 // 启动前先做占用检查（见 preflight.go）；等不到调试地址时**直接报错**，
 // 不再退回按端口直连——那条路会把别人的浏览器接管过来，静默破坏 WAF 绕过的前提。
-func launchHumanChrome(port, profile, url string) (*exec.Cmd, string, error) {
+func launchHumanChrome(ctx context.Context, port, profile, url string) (*exec.Cmd, string, error) {
 	bin, err := config.FindChrome()
 	if err != nil {
 		return nil, "", err
@@ -350,6 +379,10 @@ func launchHumanChrome(port, profile, url string) (*exec.Cmd, string, error) {
 	select {
 	case ws := <-wsCh:
 		return cmd, ws, nil
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, "", ctx.Err()
 	case <-time.After(config.TimeoutChromeWSWait):
 		// 等满这么久还没读到地址，说明我们起的这个实例没能成为调试端口的拥有者。
 		// 最典型的成因是 profile 或端口已被另一个 Chrome 占着——新实例把 URL
@@ -414,7 +447,9 @@ func autoLogin(ctx context.Context, username, password string) error {
 			fmt.Printf(">>> 检测到已有登录态（Cookie 有效，当前在 %s），跳过登录\n", href)
 			return nil
 		}
-		time.Sleep(config.PollExistingLoginTick)
+		if !sleepCtx(ctx, config.PollExistingLoginTick) {
+			return ctx.Err()
+		}
 	}
 
 	// 等登录表单就绪（附加后标签页可能还在自刷新）
@@ -433,12 +468,18 @@ func autoLogin(ctx context.Context, username, password string) error {
 			return err
 		}
 
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		// 截图验证码（所见即所得）
 		var png []byte
 		capCtx, cancelCap := context.WithTimeout(ctx, config.TimeoutCaptchaShot)
-		err := chromedp.Run(capCtx, chromedp.Screenshot(config.SelCaptchaImg, &png, chromedp.NodeVisible, chromedp.ByQuery))
+		err := safeRun(capCtx, chromedp.Screenshot(config.SelCaptchaImg, &png, chromedp.NodeVisible, chromedp.ByQuery))
 		cancelCap()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			slog.Warn("截图验证码失败，转人工登录", "err", err)
 			return manualLoginFallback(ctx)
 		}
@@ -448,7 +489,18 @@ func autoLogin(ctx context.Context, username, password string) error {
 		}
 
 		code, err := ocrCaptcha(imgPath)
+		_ = os.Remove(imgPath)
 		if err != nil {
+			if i < config.MaxLoginTry {
+				slog.Warn("验证码 OCR 失败，刷新验证码后重试", "第几次", i, "err", err)
+				refreshCtx, cancelRef := context.WithTimeout(ctx, config.TimeoutSingleAction)
+				_ = safeRun(refreshCtx, chromedp.Click(config.SelCaptchaImg, chromedp.ByQuery))
+				cancelRef()
+				if !sleepCtx(ctx, config.WaitCaptchaRefresh) {
+					return ctx.Err()
+				}
+				continue
+			}
 			slog.Warn("验证码 OCR 失败，转人工登录", "err", err)
 			return manualLoginFallback(ctx)
 		}
@@ -458,7 +510,7 @@ func autoLogin(ctx context.Context, username, password string) error {
 		}
 
 		submitCtx, cancelSub := context.WithTimeout(ctx, config.TimeoutLoginSubmit)
-		_ = chromedp.Run(submitCtx, chromedp.Click(config.SelLoginBtn, chromedp.ByQuery))
+		_ = safeRun(submitCtx, chromedp.Click(config.SelLoginBtn, chromedp.ByQuery))
 		cancelSub()
 
 		ok, reason := waitLoginResult(ctx)
@@ -466,12 +518,17 @@ func autoLogin(ctx context.Context, username, password string) error {
 			fmt.Println(">>> 自动登录成功！")
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		slog.Warn("登录未成功，刷新验证码后重试", "原因", reason)
 		// 点击验证码图片换新码
 		refreshCtx, cancelRef := context.WithTimeout(ctx, config.TimeoutSingleAction)
-		_ = chromedp.Run(refreshCtx, chromedp.Click(config.SelCaptchaImg, chromedp.ByQuery))
+		_ = safeRun(refreshCtx, chromedp.Click(config.SelCaptchaImg, chromedp.ByQuery))
 		cancelRef()
-		time.Sleep(config.WaitCaptchaRefresh)
+		if !sleepCtx(ctx, config.WaitCaptchaRefresh) {
+			return ctx.Err()
+		}
 	}
 	// OCR 多次不过（可能验证码区分大小写），转人工兜底：浏览器是可见的，用户可直接输
 	slog.Warn("OCR 连续失败，转人工兜底", "次数", config.MaxLoginTry)
@@ -495,7 +552,7 @@ func fillInput(ctx context.Context, sel, val string) error {
 	fillCtx, cancel := context.WithTimeout(ctx, config.TimeoutSingleAction)
 	defer cancel()
 	var resp string
-	if err := chromedp.Run(fillCtx, chromedp.Evaluate(js, &resp)); err != nil {
+	if err := safeRun(fillCtx, chromedp.Evaluate(js, &resp)); err != nil {
 		return fmt.Errorf("填写 %s 失败: %w", sel, err)
 	}
 	if resp != "ok" {
@@ -511,8 +568,8 @@ func waitLoginResult(ctx context.Context) (bool, string) {
 		pollCtx, cancel := context.WithTimeout(ctx, config.TimeoutSingleAction/2)
 		var href string
 		var hasPwd bool
-		_ = chromedp.Run(pollCtx, chromedp.Evaluate(`location.href`, &href))
-		_ = chromedp.Run(pollCtx, chromedp.Evaluate(
+		_ = safeRun(pollCtx, chromedp.Evaluate(`location.href`, &href))
+		_ = safeRun(pollCtx, chromedp.Evaluate(
 			fmt.Sprintf(`!!document.querySelector(%q)`, config.SelPassword), &hasPwd))
 		cancel()
 		if strings.Contains(href, config.TextLoginErrFlag) {
@@ -521,7 +578,9 @@ func waitLoginResult(ctx context.Context) (bool, string) {
 		if !hasPwd && !strings.Contains(href, "loginErr") {
 			return true, ""
 		}
-		time.Sleep(config.PollLoginResultTick)
+		if !sleepCtx(ctx, config.PollLoginResultTick) {
+			return false, "登录等待已取消"
+		}
 	}
 	return false, "等待登录结果超时"
 }
@@ -572,7 +631,7 @@ func manualLoginFallback(ctx context.Context) error {
 	for {
 		pollCtx, cancel := context.WithTimeout(ctx, config.TimeoutNavPollTick)
 		var hasPwd bool
-		_ = chromedp.Run(pollCtx, chromedp.Evaluate(
+		_ = safeRun(pollCtx, chromedp.Evaluate(
 			fmt.Sprintf(`!!document.querySelector(%q)`, config.SelPassword), &hasPwd))
 		cancel()
 		if hasPwd {
@@ -583,6 +642,8 @@ func manualLoginFallback(ctx context.Context) error {
 			return nil
 		}
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-manualCh:
 			fmt.Println(">>> 收到手动继续信号，开始自动答题")
 			return nil
@@ -599,10 +660,10 @@ func detectMode(ctx context.Context) string {
 	modeCtx, cancel := context.WithTimeout(ctx, config.TimeoutSingleAction)
 	defer cancel()
 	// 等页面渲染稳定后再判断
-	_ = chromedp.Run(modeCtx, chromedp.Sleep(config.PollAssignmentTick))
+	_ = safeRun(modeCtx, chromedp.Sleep(config.PollAssignmentTick))
 
 	var isCode, isQuiz bool
-	_ = chromedp.Run(modeCtx,
+	_ = safeRun(modeCtx,
 		chromedp.Evaluate(`!!(window.monaco && monaco.editor && monaco.editor.getEditors && monaco.editor.getEditors().length > 0)`, &isCode),
 		chromedp.Evaluate(`(function(){
 			var t = document.body.innerText || '';
@@ -627,7 +688,7 @@ func solveCode(ctx context.Context) (score int, finished bool, err error) {
 
 	// 未刷完，获取题干
 	var question string
-	if err = chromedp.Run(mainCtx,
+	if err = safeRun(mainCtx,
 		chromedp.Text(config.SelCodeQuestion, &question, chromedp.ByQuery),
 	); err != nil {
 		return 0, false, fmt.Errorf("获取题目失败: %w", err)
@@ -644,7 +705,7 @@ func solveCode(ctx context.Context) (score int, finished bool, err error) {
 	fillCodeJS := fmt.Sprintf(`monaco.editor.getEditors()[0].setValue(%s)`, string(codeBytes))
 
 	var scoreStr string
-	if err = chromedp.Run(mainCtx,
+	if err = safeRun(mainCtx,
 		chromedp.WaitVisible(config.SelMonaco, chromedp.ByQuery),
 		chromedp.Evaluate(fillCodeJS, nil),
 		chromedp.WaitVisible(config.XPathSubmitBtn, chromedp.BySearch),
@@ -750,7 +811,9 @@ func readTotalScore(ctx context.Context) float64 {
 func waitScoreChange(ctx context.Context, before float64) float64 {
 	deadline := time.Now().Add(config.WaitScoreChange)
 	for time.Now().Before(deadline) {
-		time.Sleep(config.PollScoreTick)
+		if !sleepCtx(ctx, config.PollScoreTick) {
+			return before
+		}
 		now := readTotalScore(ctx)
 		if now >= 0 && now != before {
 			return now
@@ -767,20 +830,24 @@ type quizItem struct {
 	Answered bool   `json:"answered"`
 }
 
-// genQuizAnswers 生成某道题的答案；try > 1 时带上重答提醒。
-func genQuizAnswers(it quizItem, try int) ([]string, error) {
-	hint := ""
+// genQuizAnswers 生成某道题的答案；try > 1 时带上重答提醒与上次未达标答案。
+func genQuizAnswers(it quizItem, try int, prevAnswers []string) ([]string, error) {
+	var hints []string
 	if try > 1 {
-		hint = ai.Prompts.ReanswerSuffix
+		hints = append(hints, ai.Prompts.ReanswerSuffix)
+		if len(prevAnswers) > 0 {
+			hints = append(hints, fmt.Sprintf("\n上次提交的答案为：%s，未能得分，请重新审题并避免重复相同的错误答案。",
+				strings.Join(prevAnswers, " | ")))
+		}
 	}
 	if it.N == 1 {
-		letter, err := ai.AnswerChoice(it.Text, hint)
+		letter, err := ai.AnswerChoice(it.Text, hints...)
 		if err != nil {
 			return nil, err
 		}
 		return []string{letter}, nil
 	}
-	return ai.AnswerMulti(it.Text, it.N, hint)
+	return ai.AnswerMulti(it.Text, it.N, hints...)
 }
 
 // solveQuizItem 作答单道题，含"提交后回读得分 → 不达标则重答"的闭环。
@@ -790,12 +857,35 @@ func genQuizAnswers(it quizItem, try int) ([]string, error) {
 func solveQuizItem(ctx context.Context, it quizItem) float64 {
 	lastScore := -1.0
 	var lastAnswers []string
+	tries := 0
+	recorded := false
+	earlyReason := ""
+	defer func() {
+		if recorded || tries == 0 {
+			return
+		}
+		judgment := earlyReason
+		if judgment == "" {
+			judgment = fmt.Sprintf("第 %d 次作答中途中断，最后已知得分 %g", tries, lastScore)
+		}
+		noteResult(QuestionResult{
+			Pid: it.Pid, Text: it.Text, Answer: strings.Join(lastAnswers, " | "),
+			Score: lastScore, Tries: tries, Judgment: judgment,
+		})
+	}()
+
 	for try := 1; try <= config.C.MaxAnswerTry; try++ {
+		if ctx.Err() != nil {
+			earlyReason = "任务已取消或超时"
+			return lastScore
+		}
+		tries = try
 		before := readTotalScore(ctx)
 
-		answers, err := genQuizAnswers(it, try)
+		answers, err := genQuizAnswers(it, try, lastAnswers)
 		if err != nil {
 			slog.Error("生成答案失败", "pid", it.Pid, "err", err)
+			earlyReason = "生成答案失败：" + err.Error()
 			return lastScore
 		}
 		lastAnswers = answers
@@ -806,13 +896,17 @@ func solveQuizItem(ctx context.Context, it quizItem) float64 {
 		var resp string
 		if err := safeRun(ctx, chromedp.Evaluate(quizFillJS(it.Pid, answers), &resp)); err != nil || resp != "ok" {
 			slog.Error("填入答案失败", "pid", it.Pid, "resp", resp, "err", err)
+			earlyReason = fmt.Sprintf("填入答案失败：%v %s", err, resp)
 			return lastScore
 		}
 
 		// 等自动提交生效（saveTip 变"已提交"）
 		submitted := false
 		for i := 0; i < config.PollQuizSubmittedMax; i++ {
-			time.Sleep(config.PollQuizSubmittedTick)
+			if !sleepCtx(ctx, config.PollQuizSubmittedTick) {
+				earlyReason = "等待提交确认时任务已取消或超时"
+				return lastScore
+			}
 			var tip string
 			_ = safeRun(ctx, chromedp.Evaluate(quizTipJS(it.Pid), &tip))
 			if strings.Contains(tip, config.TextQuizSubmitted) {
@@ -822,6 +916,7 @@ func solveQuizItem(ctx context.Context, it quizItem) float64 {
 		}
 		if !submitted {
 			slog.Warn("未确认到提交状态（可能仍在处理）", "pid", it.Pid)
+			earlyReason = "未确认到提交状态"
 			return lastScore
 		}
 
@@ -834,6 +929,7 @@ func solveQuizItem(ctx context.Context, it quizItem) float64 {
 				Score: -1, Tries: try,
 				Judgment: "本页无总分区域，得分无法判定（按通过处理，不重答）",
 			})
+			recorded = true
 			return -1
 		}
 		after := waitScoreChange(ctx, before)
@@ -854,6 +950,7 @@ func solveQuizItem(ctx context.Context, it quizItem) float64 {
 				Score: delta, Tries: try,
 				Judgment: fmt.Sprintf("第 %d 次作答得 %g 分，页面总分 %g", try, delta, after),
 			})
+			recorded = true
 			return lastScore
 		}
 		slog.Warn("本次得分未达阈值，准备重答", "pid", it.Pid, "得分", delta, "已尝试", try, "上限", config.C.MaxAnswerTry)
@@ -866,6 +963,7 @@ func solveQuizItem(ctx context.Context, it quizItem) float64 {
 		Score: lastScore, Tries: config.C.MaxAnswerTry,
 		Judgment: fmt.Sprintf("已尝试 %d 次仍未达标", config.C.MaxAnswerTry),
 	})
+	recorded = true
 	return lastScore
 }
 
@@ -888,7 +986,9 @@ func solveQuizPage(ctx context.Context, num int) (int, error) {
 		if len(items) > 0 {
 			break
 		}
-		time.Sleep(config.PollQuizListTick)
+		if !sleepCtx(quizCtx, config.PollQuizListTick) {
+			return 0, quizCtx.Err()
+		}
 	}
 	if len(items) == 0 {
 		return 0, fmt.Errorf("页面上没有找到题目表单（answerForm），可能不在作业页上")
@@ -904,6 +1004,9 @@ func solveQuizPage(ctx context.Context, num int) (int, error) {
 
 	done, failed := 0, 0
 	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if done >= num {
 			break
 		}
@@ -927,7 +1030,9 @@ func solveQuizPage(ctx context.Context, num int) (int, error) {
 	slog.Info("完成", "本轮处理", done, "疑似失分", failed)
 
 	// 读取总分
-	time.Sleep(config.WaitBeforeReadScore)
+	if !sleepCtx(quizCtx, config.WaitBeforeReadScore) {
+		return 0, quizCtx.Err()
+	}
 	total := readTotalScore(quizCtx)
 	if total < 0 {
 		slog.Warn("未能读取到总分")
@@ -970,7 +1075,7 @@ func dumpPage(ctx context.Context) {
 	slog.Info("等待页面动态内容渲染...")
 	for i := 0; i < config.PollDumpMax; i++ {
 		var bodyLen int
-		_ = chromedp.Run(dumpCtx, chromedp.Evaluate(`document.body ? (document.body.innerText||'').trim().length : -1`, &bodyLen))
+		_ = safeRun(dumpCtx, chromedp.Evaluate(`document.body ? (document.body.innerText||'').trim().length : -1`, &bodyLen))
 		if bodyLen > config.RenderTextThreshold {
 			slog.Info("页面内容已渲染", "正文字符数", bodyLen)
 			break
@@ -981,20 +1086,20 @@ func dumpPage(ctx context.Context) {
 	// 直接执行 JS 取整页 HTML，避免 chromedp 的"等待元素"动作在 frameset 等
 	// 老式页面结构上挂起而超时
 	var html string
-	if err := chromedp.Run(dumpCtx, chromedp.Evaluate(`document.documentElement.outerHTML`, &html)); err != nil {
+	if err := safeRun(dumpCtx, chromedp.Evaluate(`document.documentElement.outerHTML`, &html)); err != nil {
 		slog.Error("dump 页面失败", "err", err)
 		return
 	}
 
 	// 诊断：打印当前 URL / 标题 / 长度，判断是否抓到了空壳页面
 	var href, title string
-	_ = chromedp.Run(dumpCtx, chromedp.Evaluate(`location.href`, &href))
-	_ = chromedp.Run(dumpCtx, chromedp.Evaluate(`document.title`, &title))
+	_ = safeRun(dumpCtx, chromedp.Evaluate(`location.href`, &href))
+	_ = safeRun(dumpCtx, chromedp.Evaluate(`document.title`, &title))
 	slog.Info("[诊断] dump 结果", "href", href, "title", title, "长度", len(html))
 
 	// 打印所有链接和可见按钮文本，用于定位做题入口
 	var navInfo string
-	_ = chromedp.Run(dumpCtx, chromedp.Evaluate(`JSON.stringify((function(){
+	_ = safeRun(dumpCtx, chromedp.Evaluate(`JSON.stringify((function(){
 		var links = Array.from(document.querySelectorAll('a[href]')).filter(function(a){return a.offsetParent!==null;}).map(function(a){
 			return {text:(a.innerText||'').trim().slice(0,30), href:(a.getAttribute('href')||'').slice(0,80)};
 		}).filter(function(x){return x.text!=='';});
