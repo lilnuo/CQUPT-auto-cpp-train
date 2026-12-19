@@ -4,12 +4,11 @@
 
 一个能**自动登录 + 自动做题 + 回读得分 + 答错重试**的脚本：启动浏览器 → 过 WAF → OCR 识别验证码登录 → 选作业卡 → 逐题 AI 作答 → 自动提交 → 读回分数，没得分就换思路重答。
 
-当前版本：**v1.3.1**（见 [VERSION](./VERSION) / [CHANGELOG.md](./CHANGELOG.md)）
+当前版本：**v1.4.0**（见 [VERSION](./VERSION) / [CHANGELOG.md](./CHANGELOG.md)）
 
-> v1.3.0 新增**可选的服务模式**：命令行用法没变，另提供一条 HTTP 服务入口（MySQL 队列 + 后台 worker + 进度页），适合「多个人提交任务、机器排队慢慢刷」。见下方[服务模式](#服务模式可选v130-新增)。
+> **v1.4.0 架构与稳定性更新**：原 `mac/` 与 `windows/` 两套平行副本正式合并为**仓库根目录单一 Go 模块**，macOS / Windows / Linux 共用同一套代码（系统路径差异由 `config/env.go` 按 `runtime.GOOS` 自动适配）；同时修复了上下文取消透传、重答反馈闭环、AI 请求超时、验证码临时文件清理与服务端重试计数累加等问题。
 >
-> v1.3.1：`schema.sql` 不再建应用账号，改由你自己建号设口令（`DB_PASSWORD` 因此变成**必填项**）。
-> 理由一句话：仓库是公开的，**写在仓库里的固定口令等于没有口令**。命令行与服务模式接口都没变。
+> v1.3.0 新增**可选的服务模式**（HTTP + MySQL 队列 + 后台 worker + 进度页）；v1.3.1 起 `schema.sql` 不再内置应用账号口令，`DB_PASSWORD` 为**必填项**。
 
 ---
 
@@ -27,67 +26,83 @@
 
 ---
 
-## 平台版本对照
+## 支持平台与题型
 
-本仓库同时收录两个平台版本，核心逻辑一致，仅浏览器路径 / Python 命令解析按系统适配（差异统一收敛在各自的 `config/env.go` 里）。**请按你的系统进对应目录**：
+### 跨平台支持（单一代码库）
 
-| 目录 | 平台 | 适用 |
-|------|------|------|
-| [`mac/`](./mac) | macOS | Mac 上的 Chrome |
-| [`windows/`](./windows) | Windows 11 | Win11 上的 Chrome（已交叉编译验证可生成 exe） |
+v1.4.0 起不再区分 `mac/` 与 `windows/` 目录，**直接在仓库根目录运行即可**。浏览器路径、Python 解释器探测与进程锁检查全部收敛在 `config/env.go` 与 `train/preflight.go`，已验证 macOS (`darwin/arm64`)、Windows (`windows/amd64`)、Linux (`linux/amd64`) 三平台编译通过。
 
-> ⚠️ 两个目录是**平行副本**：改一处要记得同步另一处（见下方「维护指南」）。
-
----
-
-## 支持题型
+### 支持题型
 
 | 题型 | 命令 | 说明 |
 |------|------|------|
 | 选择 / 填空题（整页内嵌题） | `go run .` | 自动识别选项字母 / 填空内容，自动提交，回读得分 |
-| 程序片段编程题 | `go run . -mode=progap` | AI 补全代码中嵌的空，提交后读判题回显，未通过可重做 |
+| 程序片段编程题 | `go run . -mode=progap` | AI 补全代码中嵌的空，提交后读判题回显，未通过可带回显重做 |
 
 ---
 
-## 快速开始（以 macOS 为例）
+## 环境准备与快速开始
+
+### 1. 前置依赖
+
+1. **Go**：到 https://go.dev/dl/ 安装 Go（项目使用 Go 1.26+），终端验证 `go version`。
+2. **Google Chrome**：安装 Chrome 浏览器（Windows 下会自动探测 `%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe`、`Program Files` 及 Edge；macOS 自动探测 `/Applications/Google Chrome.app`；也可通过 `CHROME_PATH` 手动指定）。
+3. **Python 3 + ddddocr（验证码识别）**：
+   - Windows 安装 Python 时务必勾选 **Add Python to PATH**。
+   - 安装依赖：
+     ```bash
+     pip install ddddocr
+     ```
+   - 脚本会自动探测 `PYTHON_BIN` → 本机 venv → 系统 `python` / `py` / `python3`。
+4. **火山引擎 API 凭据**：到 https://console.volcengine.com/ark 开通服务（有免费额度），创建 **API Key** 和 **模型接入点 ID（Model ID）**。
+
+### 2. 配置并运行
+
+**macOS / Linux：**
 
 ```bash
-cd mac
-cp .env.example .env        # 填入火山引擎 ARK_API_KEY / ARK_MODEL_ID
-go run .                   # 刷选择题/填空题；程序题用 go run . -mode=progap
+cp .env.example .env        # 填入 ARK_API_KEY 和 ARK_MODEL_ID
+go run .                    # 刷选择/填空题；程序题用 go run . -mode=progap
 ```
 
-Windows 步骤完全一致，只是进 `windows` 目录，且命令在 PowerShell 里用 `copy .env.example .env`。
-两个目录里各自的 `README.md` 有该平台的完整环境安装说明（Go / Chrome / Python+ddddocr）。
+**Windows（PowerShell）：**
+
+```powershell
+copy .env.example .env      # 用记事本或 VS Code 填入 ARK_API_KEY 和 ARK_MODEL_ID
+go run .                    # 刷选择/填空题；程序题用 go run . -mode=progap
+```
+
+按提示输入学号、密码、想刷的题目数量（建议先填 1~3 验证，确认没问题再放量）。
+
+> ⚠️ **Windows 运行前请先关闭所有已打开的 Chrome 窗口**：如果已有 Chrome 在运行，新启动的进程会把网址转给旧实例，导致调试端口未开启、脚本无法连接。
 
 ---
 
 ## 项目结构
 
-```
-mac/  (或 windows/)
+```text
+.
 ├── main.go              # CLI 入口（薄壳）：解析参数、交互式问答、打印结果
-├── train/               # ★ 刷题流程本体（v1.3.0 从 main 包抽出来）
+├── train/               # ★ 刷题流程本体（CLI 与服务端共用）
 │   ├── api.go           #   对外接口：Run / Request / Result / 进度事件 / 哨兵错误
 │   ├── train.go         #   登录 + 过 WAF + 选择/填空题 + 得分闭环
-│   ├── progap.go        #   程序片段编程题 + 判题回显解析
+│   ├── progap.go        #   程序片段编程题 + 判题回显解析与带反馈重答
 │   └── preflight.go     #   启动浏览器前的占用闸门（端口 / profile 锁探测）
 ├── config/              # ★ 全部可调项的集中地
 │   ├── config.go        #   环境变量读取 + Config + 重答策略判定
 │   ├── site.go          #   站点 DOM 契约（选择器/XPath/正则/文案）+ 所有超时参数
-│   └── env.go           #   平台差异唯一来源（Chrome 路径 / Python 探测 / profile 目录）
+│   └── env.go           #   跨平台差异唯一来源（Chrome 路径 / Python 探测 / profile 目录）
 ├── ai/                  # 大模型调用
 │   ├── ai.go            #   统一入口：Answer / AnswerChoice / AnswerMulti / AnswerBlanks / AnswerCode
 │   └── prompts.go       #   Prompt 集中管理与外部覆盖（prompts.json）
 ├── ocr/                 # ddddocr 验证码识别（Python 脚本封装）
 ├── server/              # 服务模式（可选）：HTTP + MySQL 队列 + worker + 进度页
 ├── tools/               # 排查用的小工具（cdpdiag / aitest / attachtest / logindump / wafprobe）
-└── prompts.example.json # Prompt 模板，由 go run . -prompts-init 生成
+├── prompts.example.json # Prompt 模板，由 go run . -prompts-init 生成
+├── .env.example         # 环境变量配置模板
+├── VERSION              # 当前版本号
+└── CHANGELOG.md         # 版本更新日志
 ```
-
-> 各包都带 `_test.go`。`train` 之所以单独成包：Go **不允许导入 `package main`**，
-> 服务端要复用刷题流程，流程就得先离开 `main` 包——「能跑起来的脚本」和
-> 「能被别的代码调用的模块」是两回事。
 
 **改一个东西该去哪里：**
 
@@ -103,14 +118,14 @@ mac/  (或 windows/)
 
 ## 配置说明
 
-两个版本都通过 `.env` 读配置（模板见 `.env.example`）：
+在根目录通过 `.env` 读取配置（模板见 [.env.example](./.env.example)）：
 
-```
+```env
 ARK_API_KEY=你的火山引擎API-Key
 ARK_MODEL_ID=你的模型接入点ID
 ```
 
-其它可选环境变量（两平台通用，完整默认值见 `config/config.go`）：
+其它可选环境变量（完整默认值见 `config/config.go`）：
 
 | 变量 | 默认 | 作用 |
 |------|------|------|
@@ -157,12 +172,10 @@ go run .
 
 命令行用法**没有任何变化**。这一节是给「想让机器排队慢慢刷、多个人提交任务」的场景准备的。
 
-为什么需要排队：一次刷题要独占一个 Chrome 进程、一个 profile、一个调试端口，
-所以一台机器上并发不了。硬要并发，请求只会在浏览器那一层排长队——提交的人既看不到进度，
-也不知道自己排在第几位。
+为什么需要排队：一次刷题要独占一个 Chrome 进程、一个 profile、一个调试端口，所以一台机器上并发不了。通过 MySQL 队列把任务串行化，提交方立刻拿到任务 ID 轮询进度。
 
 ```bash
-# 1) 建库建表（只需一次）
+# 1) 建库建表（只需一次；Windows PowerShell 用 Get-Content server\schema.sql | mysql -uroot -p）
 mysql -uroot -p < server/schema.sql
 
 # 2) 自己建应用账号并授权（口令自己定；仓库里不提供默认口令）
@@ -175,19 +188,11 @@ TASK_SECRET=至少32个字符的随机串，用 openssl rand -hex 32 生成
 DB_USER=cqupt_app
 DB_PASSWORD=第 2 步你设的那个口令
 EOF
-# 完整变量表见 server/README.md
+# Windows 注意：用记事本或 VS Code 按 UTF-8 无 BOM 保存，不要用 PowerShell 5.1 的 Out-File -Encoding utf8
 
 # 4) 起服务
 go run ./server
 ```
-
-> **为什么建号语句不在 `schema.sql` 里**：建号必然要带一句口令明文，而仓库是公开的——
-> 写在仓库里的固定口令等于没有口令，只是看起来有。所以这一步留给你自己做，
-> 顺手把口令写进第 3 步的 `DB_PASSWORD`（**必填，没有默认值**）。
->
-> 已经按 v1.3.0 建过号的库要注意：`CREATE USER IF NOT EXISTS` 对已存在的账号是幂等
-> no-op（只出 warning，`IDENTIFIED BY` 被忽略），所以**重跑 `schema.sql` 换不掉旧口令**，
-> 得用 `ALTER USER 'cqupt_app'@'localhost' IDENTIFIED BY '<新口令>';`
 
 | 接口 | 作用 |
 |------|------|
@@ -198,46 +203,45 @@ go run ./server
 | `GET /` | 进度页（人看的） |
 | `GET /healthz` | 健康检查 |
 
-设计取舍、可靠性机制（重试退避 / 续租心跳 / 僵死回收 / 优雅退出排空）、
-密码怎么存、有哪些已知限制，都写在 **[`server/README.md`](./mac/server/README.md)** 里。
+设计取舍、可靠性机制（重试退避 / 续租心跳 / 僵死回收 / 优雅退出排空）、密码加密存储与已知限制，详见 **[`server/README.md`](./server/README.md)**。
 
-> ⚠️ 进度页**没有鉴权**，服务默认只监听 `127.0.0.1`。要对外暴露必须先加认证，
-> 否则任何人都能看到所有学号与错误信息。
+> ⚠️ 进度页**没有鉴权**，服务默认只监听 `127.0.0.1`。要对外暴露必须先加认证，否则任何人都能看到所有学号与错误信息。
 
 ---
 
-## 维护指南（给日后更新的自己 / 协作者）
+## 开发与维护指南
 
-1. **改核心逻辑时，两个平台都要改**：`mac/` 和 `windows/` 下都有
-   `main.go` `train/` `ai/` `config/` `ocr/` `server/` `tools/`。
-   两处逻辑要保持一致；平台差异**只在** `config/env.go`（Chrome 路径候选、Python 候选、profile 目录）一处，
-   改完记得两边都跑 `go test ./...`。
-2. **改完记日志**：在 [CHANGELOG.md](./CHANGELOG.md) 加一条，并**升 `VERSION`**（SemVer：新功能升次版本号，修 Bug 升修订号；结构性重构也走次版本号）。
-3. **两个目录的 README 顶部版本号**一并改成新的 vX.Y.Z（保持一致）。
-4. **提交并打 tag**：
+1. **单一主代码库**：所有平台共用根目录同一套代码；平台差异只放在 `config/env.go` 与 `train/preflight.go` 中。
+2. **本地自测与交叉编译**：
+   ```bash
+   go vet ./...
+   go test -race ./...
+   # 需要跑 MySQL 队列测试时显式传入 DSN：
+   CQUPT_TEST_DSN='cqupt_app:口令@tcp(127.0.0.1:3306)/cqupt_train?parseTime=true&loc=Local&charset=utf8mb4' go test -race ./...
+   ```
+3. **版本发布规范**：每次改动在 [CHANGELOG.md](./CHANGELOG.md) 登记并更新 [VERSION](./VERSION)（SemVer：结构性重构或新功能升次版本号，修 Bug 升修订号），然后打 tag 推送：
    ```bash
    git add -A
-   git commit -m "v1.3.0: 服务模式 + train 包重构 + 占用闸门"
-   git tag v1.3.0
+   git commit -m "v1.4.0: 合并单一主代码库与上下文取消/重答/状态一致性修复"
+   git tag v1.4.0
    git push && git push --tags
    ```
-5. **密钥永远不会进仓库**：`.env`（AI Key）与 `server.env`（`TASK_SECRET` + 数据库口令）都已被 `.gitignore` 排除；
-   只提交 `mac/.env.example` / `windows/.env.example`。`prompts.json`（个人调参）与 `wrong_answers.md`（个人复盘）同样已排除。
-6. **服务端测试默认跳过**：涉及 MySQL 的用例需要显式给 DSN 才会跑——
-   ```bash
-   CQUPT_TEST_DSN='cqupt_app:口令@tcp(127.0.0.1:3306)/cqupt_train?parseTime=true&loc=Local&charset=utf8mb4' go test ./...
-   ```
+4. **密钥不入库**：`.env`、`server.env`、`.env.server`、`prompts.json` 与 `wrong_answers.md` 均已由 `.gitignore` 排除。
 
 ---
 
 ## 常见问题
 
-- **白屏 / 页面为空**：站点瑞数 WAF，脚本采用「原生启动 Chrome 过挑战再接管」的方式绕过，启动后请耐心等约 20 秒，不要去动弹出的浏览器窗口。
-- **报错「建立浏览器控制连接失败」**：先跑 `go run ./tools/cdpdiag -headless`（不弹窗口），它会逐层报告卡在哪一步。
-  最常见的一类成因是 **profile 或调试端口被另一个 Chrome 占着**——程序现在会在启动浏览器之前就把这种情况拦下来并直接报错，
-  提示你退出所有 Chrome，或用 `CDP_PORT` / `CHROME_USER_DATA` 换一组端口与 profile。
+- **白屏 / 页面为空**：站点有瑞数 WAF，脚本采用「原生启动 Chrome 过挑战再接管」的方式绕过，启动后请耐心等约 20 秒，不要去动弹出的浏览器窗口。
+- **报错「建立浏览器控制连接失败」**：先跑 `go run ./tools/cdpdiag -headless`（不弹窗口），它会逐层报告卡在哪一步。最常见成因是 **profile 或调试端口被另一个 Chrome 占着**——退出所有 Chrome，或用 `CDP_PORT` / `CHROME_USER_DATA` 换一组端口与 profile。
+- **Windows 上连不上浏览器**：运行前先**关掉所有 Chrome 窗口**（必要时在任务管理器结束残留的 `chrome.exe`）。
 - **验证码识别失败**：脚本自动重试 4 次，仍失败会停下来让你在浏览器里手动登录，登录后自动继续。
-- **Windows 上连不上浏览器**：运行前先**关掉所有 Chrome 窗口**（Windows 已运行的 Chrome 会吞掉网址导致调试端口打不开）。
 - **换更强的模型**：改 `.env` 里的 `ARK_MODEL_ID` 指向别的接入点即可（模型太弱可能得 0 分）。
-- **某题反复重答还是 0 分**：说明模型确实做不出来（或题目有坑），会被记进 `wrong_answers.md`。可换更强模型，或调高 `REANSWER_THRESHOLD` 让它多试几次。
+- **某题反复重答还是 0 分**：会被记进 `wrong_answers.md`。可换更强模型，或调高 `REANSWER_THRESHOLD` 让它多试几次。
 - **想省 token**：设 `MAX_ANSWER_TRY=1`，即只答一次、不回读重试。
+
+---
+
+## 效果图
+
+![show](img/show.png)
