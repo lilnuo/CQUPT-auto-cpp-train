@@ -176,6 +176,9 @@ func (w *Worker) execute(parent context.Context, t *Task) {
 		delay := w.retryDelay(t.TryCount)
 		if err := w.store.ReleaseForRetry(parent, t.ID, w.cfg.WorkerID, delay, runErr.Error()); err != nil {
 			log.Error("退回队列失败", "err", err)
+			if !errors.Is(err, ErrLockLost) {
+				w.finish(parent, t, nil, "退回队列失败: "+err.Error()+"; 原错误: "+runErr.Error(), log)
+			}
 			return
 		}
 		log.Warn("任务失败，稍后重试", "err", runErr, "重试间隔", delay, "已用", t.TryCount, "上限", t.MaxTry)
