@@ -191,11 +191,17 @@ var ErrBrowserBusy = errors.New("浏览器调试资源已被占用")
 // 也正因为如此，服务端必须有一层队列——否则并发请求会直接在这里排长队，
 // 请求方既看不到进度、也不知道自己排在第几位。
 func Run(ctx context.Context, req Request, opt Options) (Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runMu.Lock()
 	defer runMu.Unlock()
 
 	req = req.Normalize()
 	if err := req.Validate(); err != nil {
+		return Result{Mode: req.Mode}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return Result{Mode: req.Mode}, err
 	}
 
@@ -219,9 +225,9 @@ func Run(ctx context.Context, req Request, opt Options) (Result, error) {
 		err   error
 	)
 	if req.IsProgap() {
-		score, err = runProgap(req.Username, req.Password, req.Num, req.Mode == ModeProgapDump)
+		score, err = runProgap(ctx, req.Username, req.Password, req.Num, req.Mode == ModeProgapDump)
 	} else {
-		score, err = runQuiz(req.Username, req.Password, req.Num, req.Dump)
+		score, err = runQuiz(ctx, req.Username, req.Password, req.Num, req.Dump)
 	}
 	if err != nil {
 		return Result{Mode: req.Mode, Questions: curResults}, err

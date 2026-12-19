@@ -1,9 +1,12 @@
 package train
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"cqupt/config"
@@ -281,5 +284,33 @@ func TestFindChromeErrorIsActionable(t *testing.T) {
 	}
 	if got != "/definitely/not/here/chrome" {
 		t.Errorf("应原样返回，得到 %q", got)
+	}
+}
+
+func TestRunRespectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := Run(ctx, Request{
+		Username: "2023000001",
+		Password: "secret",
+		Num:      1,
+		Mode:     ModeQuiz,
+	}, Options{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消的 ctx 应立即返回 context.Canceled，实际: %v", err)
+	}
+}
+
+func TestSleepCtxReturnsImmediatelyOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	if ok := sleepCtx(ctx, 5*time.Second); ok {
+		t.Fatal("已取消的 ctx 上 sleepCtx 应返回 false")
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("sleepCtx 未及时响应取消，耗时 %v", elapsed)
 	}
 }
