@@ -38,8 +38,8 @@ var (
 
 // runProgap 程序题完整流程：启动浏览器 → 登录 → 进入作业 → 作答。
 // dumpOnly=true 时只 dump 第一道程序题页面后返回。
-func runProgap(username, password string, num int, dumpOnly bool) (int, error) {
-	chromeCmd, browserWS, err := launchHumanChrome(config.C.CDPPort, config.UserDataDir(), config.URLLogin)
+func runProgap(parentCtx context.Context, username, password string, num int, dumpOnly bool) (int, error) {
+	chromeCmd, browserWS, err := launchHumanChrome(parentCtx, config.C.CDPPort, config.UserDataDir(), config.URLLogin)
 	if err != nil {
 		return 0, err
 	}
@@ -49,7 +49,7 @@ func runProgap(username, password string, num int, dumpOnly bool) (int, error) {
 	}()
 
 	// browserWS 一定非空：读不到调试地址时 launchHumanChrome 已经报错返回了。
-	alloctx, cancelAlloc := chromedp.NewRemoteAllocator(context.Background(), browserWS)
+	alloctx, cancelAlloc := chromedp.NewRemoteAllocator(parentCtx, browserWS)
 	defer cancelAlloc()
 
 	ctx, cancelCtx := chromedp.NewContext(alloctx)
@@ -59,7 +59,9 @@ func runProgap(username, password string, num int, dumpOnly bool) (int, error) {
 	}
 
 	slog.Info("等待 WAF 挑战自动通过", "约", config.WaitWAFChallenge.String())
-	time.Sleep(config.WaitWAFChallenge)
+	if !sleepCtx(ctx, config.WaitWAFChallenge) {
+		return 0, ctx.Err()
+	}
 
 	if err := ensureLoginPage(ctx); err != nil {
 		return 0, err
@@ -67,6 +69,7 @@ func runProgap(username, password string, num int, dumpOnly bool) (int, error) {
 	if err := autoLogin(ctx, username, password); err != nil {
 		return 0, fmt.Errorf("登录失败: %w", err)
 	}
+	emit(Event{Kind: EventLoginOK, Detail: "已登录"})
 
 	quizCtx, cancelQuiz, err := enterAssignment(ctx, alloctx)
 	if err != nil {
@@ -75,6 +78,7 @@ func runProgap(username, password string, num int, dumpOnly bool) (int, error) {
 	if cancelQuiz != nil {
 		defer cancelQuiz()
 	}
+	emit(Event{Kind: EventAssignmentIn, Detail: "已进入答题页"})
 
 	if dumpOnly {
 		return 0, progapDumpFirst(quizCtx)
@@ -125,7 +129,9 @@ func progapEnumerate(ctx context.Context) ([]progapItem, error) {
 		if err := json.Unmarshal([]byte(raw), &items); err == nil && len(items) > 0 {
 			return items, nil
 		}
-		time.Sleep(config.PollAssignmentTick)
+		if !sleepCtx(ctx, config.PollAssignmentTick) {
+			return nil, ctx.Err()
+		}
 	}
 	return nil, fmt.Errorf("作业页上没有找到程序片段编程题（programFillGapList 链接）")
 }
@@ -301,6 +307,9 @@ func progapSolve(ctx context.Context, num int) (int, error) {
 
 	done, failed := 0, 0
 	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return done - failed, err
+		}
 		if done >= num {
 			break
 		}
@@ -325,7 +334,9 @@ func progapSolve(ctx context.Context, num int) (int, error) {
 		backCtx, cancel := context.WithTimeout(ctx, config.TimeoutProgapBack)
 		_ = safeRun(backCtx, chromedp.Navigate(listURL))
 		cancel()
-		time.Sleep(config.WaitProgapBackToList)
+		if !sleepCtx(ctx, config.WaitProgapBackToList) {
+			return done - failed, ctx.Err()
+		}
 	}
 	slog.Info("完成", "通过", done-failed, "未通过或失败", failed)
 	return done - failed, nil
@@ -371,13 +382,22 @@ func judgeProgapResult(text string) progapOutcome {
 // 这与选择题"提交后锁定"的形态不同，所以这里能实现真正的重做。
 func progapAnswerOne(ctx context.Context, it progapItem, dumpFirst bool) (passed bool, err error) {
 	var last progapOutcome
+	var lastAnswers []string
 	tries := 0
 
 	// 用 defer 保证从任何出口返回都记录一次结果。
 	// 这道题有四个出口（通过 / 回显无法识别 / 次数用尽 / 出错），
 	// 逐个出口写一遍迟早会漏一个 —— 结果表缺一行，统计出来的正确率就是错的。
 	defer func() {
+		if tries == 0 {
+			return
+		}
 		if err != nil {
+			noteResult(QuestionResult{
+				Pid: it.Title, Text: it.Title, Answer: strings.Join(lastAnswers, " | "),
+				Score: 0, Tries: tries,
+				Judgment: "作答出错：" + truncate(err.Error(), 120),
+			})
 			return
 		}
 		detail := "判题未通过"
@@ -392,17 +412,23 @@ func progapAnswerOne(ctx context.Context, it progapItem, dumpFirst bool) (passed
 			score = 1
 		}
 		noteResult(QuestionResult{
-			Pid: it.Title, Text: it.Title,
+			Pid: it.Title, Text: it.Title, Answer: strings.Join(lastAnswers, " | "),
 			Score: score, Tries: tries,
 			Judgment: detail + "；回显：" + truncate(last.Raw, 120),
 		})
 	}()
 
 	for try := 1; try <= config.C.MaxAnswerTry; try++ {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		tries = try
-		outcome, err := progapAttempt(ctx, it, dumpFirst && try == 1, try)
-		if err != nil {
-			return false, err
+		outcome, answers, attemptErr := progapAttempt(ctx, it, dumpFirst && try == 1, try, lastAnswers, last.Raw)
+		if len(answers) > 0 {
+			lastAnswers = answers
+		}
+		if attemptErr != nil {
+			return false, attemptErr
 		}
 		last = outcome
 
@@ -419,13 +445,13 @@ func progapAnswerOne(ctx context.Context, it progapItem, dumpFirst bool) (passed
 }
 
 // progapAttempt 完成一次完整作答：打开题目 → 提取题干 → 生成答案 → 填入 → 提交 → 回读结果。
-// try > 1 时给 AI 追加"重答提醒"，让它换个思路。
-func progapAttempt(ctx context.Context, it progapItem, dumpFirst bool, try int) (progapOutcome, error) {
+// try > 1 时给 AI 追加"重答提醒"以及上次提交的答案与判题回显，让它针对错误修正。
+func progapAttempt(ctx context.Context, it progapItem, dumpFirst bool, try int, prevAnswers []string, prevFeedback string) (progapOutcome, []string, error) {
 	oneCtx, cancel := context.WithTimeout(ctx, config.TimeoutProgapQuestion)
 	defer cancel()
 
 	if err := safeRun(oneCtx, chromedp.Navigate(it.Href)); err != nil {
-		return progapOutcome{}, fmt.Errorf("打开题目失败: %w", err)
+		return progapOutcome{}, nil, fmt.Errorf("打开题目失败: %w", err)
 	}
 	// 等渲染（textarea 出现才算就绪）
 	for i := 0; i < config.PollProgapRenderMax; i++ {
@@ -435,7 +461,9 @@ func progapAttempt(ctx context.Context, it progapItem, dumpFirst bool, try int) 
 		if n > 0 {
 			break
 		}
-		time.Sleep(config.PollRenderTick)
+		if !sleepCtx(oneCtx, config.PollRenderTick) {
+			return progapOutcome{}, nil, oneCtx.Err()
+		}
 	}
 
 	// 提取题干：标题 + 代码区（textarea 替换为【空N】占位符）
@@ -446,15 +474,15 @@ func progapAttempt(ctx context.Context, it progapItem, dumpFirst bool, try int) 
 		Blanks int    `json:"blanks"`
 	}
 	if err := safeRun(oneCtx, chromedp.Evaluate(progapQuestionJS, &qraw)); err != nil {
-		return progapOutcome{}, fmt.Errorf("提取题干失败: %w", err)
+		return progapOutcome{}, nil, fmt.Errorf("提取题干失败: %w", err)
 	}
 	if err := json.Unmarshal([]byte(qraw), &q); err != nil {
-		return progapOutcome{}, fmt.Errorf("解析题干失败: %w", err)
+		return progapOutcome{}, nil, fmt.Errorf("解析题干失败: %w", err)
 	}
 	if q.Blanks == 0 {
 		// 兜底：题目结构不是"代码内嵌 textarea"（可能是整段编程题），走通用分支
 		slog.Warn("未发现填空 textarea，走通用编辑器分支")
-		return progapOutcome{Passed: true}, progapAnswerOneGeneric(oneCtx)
+		return progapOutcome{Passed: true}, nil, progapAnswerOneGeneric(oneCtx)
 	}
 	slog.Info("开始作答", "标题", q.Title, "空数", q.Blanks, "第几次", try)
 
@@ -467,30 +495,36 @@ func progapAttempt(ctx context.Context, it progapItem, dumpFirst bool, try int) 
 		slog.Info("题干摘要", "text", truncate(q.Text, 600))
 	}
 
-	// AI 逐空生成答案（重答时带提醒，让模型换个思路）
+	// AI 逐空生成答案（重答时带提醒、上次答案与判题回显，让模型针对报错修正）
 	question := q.Title + "\n" + q.Text
-	hint := ""
+	var hints []string
 	if try > 1 {
-		hint = ai.Prompts.ReanswerSuffix
+		hints = append(hints, ai.Prompts.ReanswerSuffix)
+		if len(prevAnswers) > 0 {
+			hints = append(hints, "\n上次提交的各空答案：\n"+strings.Join(prevAnswers, "\n"))
+		}
+		if strings.TrimSpace(prevFeedback) != "" {
+			hints = append(hints, "\n上次判题回显："+truncate(strings.TrimSpace(prevFeedback), 300))
+		}
 	}
-	answers, err := ai.AnswerBlanks(question, q.Blanks, hint)
+	answers, err := ai.AnswerBlanks(question, q.Blanks, hints...)
 	if err != nil {
-		return progapOutcome{}, err
+		return progapOutcome{}, nil, err
 	}
 
 	// 填入 textarea
 	var resp string
 	if err := safeRun(oneCtx, chromedp.Evaluate(progapFillAnswersJS(answers), &resp)); err != nil || resp != "ok" {
-		return progapOutcome{}, fmt.Errorf("填入答案失败: %v %s", err, resp)
+		return progapOutcome{}, answers, fmt.Errorf("填入答案失败: %v %s", err, resp)
 	}
 	slog.Info("已填入答案", "空数", len(answers))
 
 	// 提交（#cgSubmitBtn，提交到隐藏 iframe，页面不刷新）并回读判题结果
 	raw, err := progapSubmitAndWait(oneCtx)
 	if err != nil {
-		return progapOutcome{}, err
+		return progapOutcome{}, answers, err
 	}
-	return judgeProgapResult(raw), nil
+	return judgeProgapResult(raw), answers, nil
 }
 
 // progapSubmitAndWait 点 #cgSubmitBtn 提交，轮询结果 iframe 等判题结果。
@@ -507,7 +541,9 @@ func progapSubmitAndWait(ctx context.Context) (string, error) {
 	// 判题是服务器跑测试用例，可能几秒到几十秒
 	last := ""
 	for i := 0; i < config.PollProgapJudgeMax; i++ {
-		time.Sleep(config.PollProgapJudgeTick)
+		if !sleepCtx(ctx, config.PollProgapJudgeTick) {
+			return last, ctx.Err()
+		}
 		var result string
 		_ = safeRun(ctx, chromedp.Evaluate(progapResultJS, &result))
 		if result == "" {
