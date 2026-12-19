@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"time"
 
 	"cqupt/config"
 
@@ -15,6 +16,9 @@ import (
 
 // ChatModel 是全局模型句柄，由 InitAI 初始化。
 var ChatModel *ark.ChatModel
+
+// DefaultTimeout 为单次模型请求的超时上限，避免上游接口挂起导致永久阻塞。
+var DefaultTimeout = 90 * time.Second
 
 // InitPrompts 加载 Prompt 配置到全局 Prompts。
 //
@@ -56,7 +60,9 @@ func generate(sys, user string) (string, error) {
 		schema.SystemMessage(sys),
 		{Role: schema.User, Content: user},
 	}
-	res, err := ChatModel.Generate(context.Background(), msgs)
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeout)
+	defer cancel()
+	res, err := ChatModel.Generate(ctx, msgs)
 	if err != nil {
 		slog.Error("模型调用失败", "err", err)
 		return "", err
@@ -72,12 +78,14 @@ func generate(sys, user string) (string, error) {
 // 首次作答不传 extra，行为与改造前完全一致；
 // 重答时调用方传入 Prompts.ReanswerSuffix，让模型换个思路再想一遍。
 func withRetryHint(sys string, extra ...string) string {
+	var b strings.Builder
+	b.WriteString(sys)
 	for _, e := range extra {
 		if strings.TrimSpace(e) != "" {
-			return sys + e
+			b.WriteString(e)
 		}
 	}
-	return sys
+	return b.String()
 }
 
 // ============================================================================

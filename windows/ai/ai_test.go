@@ -133,6 +133,9 @@ func TestWithRetryHint(t *testing.T) {
 	if got := withRetryHint(sys, "", "有效提醒"); got != sys+"有效提醒" {
 		t.Errorf("应跳过空提醒取第一个有效值，得到 %q", got)
 	}
+	if got := withRetryHint(sys, "提醒1", "", "提醒2"); got != sys+"提醒1提醒2" {
+		t.Errorf("应拼接全部非空提醒，得到 %q", got)
+	}
 }
 
 // ============================================================================
