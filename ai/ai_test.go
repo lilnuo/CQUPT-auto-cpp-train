@@ -1,7 +1,9 @@
 package ai
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -250,4 +252,14 @@ func TestInitPromptsSetsGlobal(t *testing.T) {
 	}
 	// 恢复现场，避免影响其他用例
 	Prompts = PromptSet{}
+}
+
+func TestGenerateRespectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := AnswerChoiceContext(ctx, "1+1=?")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消的 ctx 应立即返回 context.Canceled，实际: %v", err)
+	}
 }

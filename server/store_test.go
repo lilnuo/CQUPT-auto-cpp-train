@@ -1249,3 +1249,78 @@ func TestLoadEnvFileRejectsBOMPrefixedFile(t *testing.T) {
 		t.Errorf("错误信息里应当给出最可能的原因（UTF-8 BOM），实际：%v", err)
 	}
 }
+
+func TestLoadConfigRejectsPublicAddrWithoutAPIToken(t *testing.T) {
+	_, err := LoadConfig(fakeEnv(map[string]string{
+		"SERVER_ADDR": "0.0.0.0:8080",
+		"DB_PASSWORD": "strong-db-password",
+		"TASK_SECRET": strings.Repeat("s", 32),
+	}))
+	if err == nil {
+		t.Fatal("监听非本机地址且未配置 SERVER_API_TOKEN 时应拒绝启动")
+	}
+}
+
+func TestLoadConfigAllowsPublicAddrWithAPIToken(t *testing.T) {
+	cfg, err := LoadConfig(fakeEnv(map[string]string{
+		"SERVER_ADDR":      "0.0.0.0:8080",
+		"DB_PASSWORD":      "strong-db-password",
+		"TASK_SECRET":      strings.Repeat("s", 32),
+		"SERVER_API_TOKEN": "super-secret-api-token",
+	}))
+	if err != nil {
+		t.Fatalf("配置了 SERVER_API_TOKEN 后应允许监听非本机地址，实际报错: %v", err)
+	}
+	if strings.Contains(cfg.Redacted(), "super-secret-api-token") {
+		t.Error("Redacted 不应泄漏 SERVER_API_TOKEN 明文")
+	}
+}
+
+func TestAuthMWProtectsAPIAndAllowsHealthz(t *testing.T) {
+	s := &Server{
+		cfg: Config{APIToken: "secret-token-123"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	h := s.Handler()
+
+	// 1. 未带令牌访问 /api/tasks/abc -> 401（在业务校验 400 之前拦截）
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/tasks/abc", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("未带令牌访问 API 应返回 401，实际 %d", rec.Code)
+	}
+
+	// 2. 错误令牌访问 / -> 401
+	reqBad := httptest.NewRequest("GET", "/", nil)
+	reqBad.Header.Set("Authorization", "Bearer wrong-token")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("错误令牌访问进度页应返回 401，实际 %d", recBad.Code)
+	}
+
+	// 3. 正确 Bearer 令牌放行至 handler（/api/tasks/abc 触发参数校验 400，证明已过鉴权）
+	reqOK := httptest.NewRequest("GET", "/api/tasks/abc", nil)
+	reqOK.Header.Set("Authorization", "Bearer secret-token-123")
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusBadRequest {
+		t.Fatalf("正确 Bearer 令牌应放行到业务路由返回 400，实际 %d", recOK.Code)
+	}
+
+	// 4. 正确 X-API-Key 令牌同样放行
+	reqKey := httptest.NewRequest("GET", "/api/tasks/abc", nil)
+	reqKey.Header.Set("X-API-Key", "secret-token-123")
+	recKey := httptest.NewRecorder()
+	h.ServeHTTP(recKey, reqKey)
+	if recKey.Code != http.StatusBadRequest {
+		t.Fatalf("正确 X-API-Key 应放行到业务路由返回 400，实际 %d", recKey.Code)
+	}
+
+	// 5. /healthz 豁免鉴权（POST /healthz 返回 405 而非 401）
+	recHealth := httptest.NewRecorder()
+	h.ServeHTTP(recHealth, httptest.NewRequest("POST", "/healthz", nil))
+	if recHealth.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("/healthz 应豁免鉴权（POST 返回 405），实际 %d", recHealth.Code)
+	}
+}

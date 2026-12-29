@@ -507,7 +507,7 @@ func progapAttempt(ctx context.Context, it progapItem, dumpFirst bool, try int, 
 			hints = append(hints, "\n上次判题回显："+truncate(strings.TrimSpace(prevFeedback), 300))
 		}
 	}
-	answers, err := ai.AnswerBlanks(question, q.Blanks, hints...)
+	answers, err := ai.AnswerBlanksContext(oneCtx, question, q.Blanks, hints...)
 	if err != nil {
 		return progapOutcome{}, nil, err
 	}
@@ -585,7 +585,7 @@ func progapAnswerOneGeneric(ctx context.Context) error {
 	}
 
 	if isEditor && p.Inputs == 0 {
-		code, err := ai.AnswerCode(p.Body)
+		code, err := ai.AnswerCodeContext(ctx, p.Body)
 		if err != nil {
 			return err
 		}
@@ -593,7 +593,7 @@ func progapAnswerOneGeneric(ctx context.Context) error {
 			return err
 		}
 	} else if p.Inputs > 0 {
-		answers, err := ai.AnswerBlanks(p.Body, p.Inputs)
+		answers, err := ai.AnswerBlanksContext(ctx, p.Body, p.Inputs)
 		if err != nil {
 			return err
 		}

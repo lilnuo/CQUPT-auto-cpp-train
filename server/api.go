@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -55,15 +56,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /", s.handleProgressPage)
 
 	// 中间件的顺序是有讲究的，由外到内分别是：
-	//   recover → 日志 → 超时 → 业务
+	//   recover → 日志 → 鉴权 → 超时 → 业务
 	//
 	// 1) recover 必须在最外层。它一旦落在日志里面，handler 里的 panic
 	//    就会把日志中间件的收尾代码一起跳过，于是"请求日志"里永远看不到
 	//    那条导致 500 的请求——恰恰是最需要看到的那条。
-	// 2) 日志在超时外面，才能记录到"因为超时被中断"这个事实（状态码 504），
-	//    以及真实的耗时。
-	// 3) 超时在业务外面，保证任何 handler 都不会无限期占着连接。
-	return s.recoverMW(s.logMW(s.timeoutMW(mux, 10*time.Second)))
+	// 2) 日志在鉴权与超时外面，才能记录到 401/504 及真实耗时。
+	// 3) 鉴权在超时和业务外面，未授权请求立刻返回 401，不消耗下游资源。
+	// 4) 超时在业务外面，保证任何 handler 都不会无限期占着连接。
+	return s.recoverMW(s.logMW(s.authMW(s.timeoutMW(mux, 10*time.Second))))
 }
 
 // ---------------------------------------------------------------------------
@@ -113,6 +114,38 @@ func (s *Server) logMW(next http.Handler) http.Handler {
 			"耗时", time.Since(start).Round(time.Millisecond),
 		)
 	})
+}
+
+// authMW 在配置了 SERVER_API_TOKEN 时，对 /api/* 强制要求令牌鉴权。
+//
+// 豁免 /healthz（供探活与负载均衡使用）；使用常量时间比较防止时序侧信道攻击。
+// 支持 Authorization: Bearer <token> 或 X-API-Key: <token>。
+func (s *Server) authMW(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.APIToken == "" || r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/" {
+			token := extractRequestToken(r)
+			if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.APIToken)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{
+					"error": "未授权：请在 Authorization: Bearer <token> 或 X-API-Key 中提供有效令牌",
+				})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func extractRequestToken(r *http.Request) string {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			return strings.TrimSpace(auth[7:])
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("X-API-Key"))
 }
 
 // recoverMW 兜住 handler 里的 panic，避免一个请求把整个服务带崩。

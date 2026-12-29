@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -31,6 +32,13 @@ type Config struct {
 	// **必填，且长度至少 32 字符**。没有它就拒绝启动，绝不做"那就先存明文吧"
 	// 这种降级——降级的后果是真实学生的学号密码明文躺在库里。
 	TaskSecret string
+
+	// APIToken 是 HTTP API（/api/*）的访问令牌（可选，环境变量 SERVER_API_TOKEN）。
+	//
+	// 仅监听本机回环（127.0.0.1 / localhost / ::1）时允许留空；
+	// 一旦监听非本机地址（如 0.0.0.0:8080 对外暴露），必须配置令牌，
+	// 否则拒绝启动，防止学生学号、作答结果和任务取消接口在网络中裸奔。
+	APIToken string
 
 	// WorkerID 标识"哪个进程领走了这个任务"，写进 tasks.locked_by。
 	WorkerID string
@@ -72,6 +80,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		DBPort:             envOr(getenv, "DB_PORT", "3306"),
 		DBName:             envOr(getenv, "DB_NAME", "cqupt_train"),
 		TaskSecret:         getenv("TASK_SECRET"),
+		APIToken:           strings.TrimSpace(getenv("SERVER_API_TOKEN")),
 		WorkerID:           getenv("WORKER_ID"),
 		WorkerPollInterval: envDuration(getenv, "WORKER_POLL_INTERVAL", 2*time.Second),
 		LockTimeout:        envDuration(getenv, "LOCK_TIMEOUT", 20*time.Minute),
@@ -100,7 +109,24 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			"否则还在正常执行的任务会被当成僵死任务抢走重跑",
 			c.LockTimeout, c.TaskMaxRuntime)
 	}
+	if !isLoopbackAddr(c.Addr) && c.APIToken == "" {
+		return c, fmt.Errorf("SERVER_ADDR(%s) 不是本机回环地址，必须设置环境变量 SERVER_API_TOKEN 以开启 API 鉴权",
+			c.Addr)
+	}
 	return c, nil
+}
+
+// isLoopbackAddr 判断监听地址是否仅限于本机回环（127.0.0.1 / localhost / ::1）。
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // DSN 拼出 go-sql-driver/mysql 需要的连接串。
@@ -117,9 +143,13 @@ func (c Config) DSN() string {
 // 密钥和数据库口令绝不能进日志——日志往往会被收集、转发、长期保存，
 // 等于把凭据又泄漏了一遍。
 func (c Config) Redacted() string {
-	return fmt.Sprintf("addr=%s db=%s@%s:%s/%s worker=%s 轮询=%s 锁超时=%s 任务超时=%s 密钥=<已隐藏>",
+	authState := "未开启(仅本机)"
+	if c.APIToken != "" {
+		authState = "已开启(<已隐藏>)"
+	}
+	return fmt.Sprintf("addr=%s db=%s@%s:%s/%s worker=%s 轮询=%s 锁超时=%s 任务超时=%s 密钥=<已隐藏> 鉴权=%s",
 		c.Addr, c.DBUser, c.DBHost, c.DBPort, c.DBName,
-		c.WorkerID, c.WorkerPollInterval, c.LockTimeout, c.TaskMaxRuntime)
+		c.WorkerID, c.WorkerPollInterval, c.LockTimeout, c.TaskMaxRuntime, authState)
 }
 
 func envOr(getenv func(string) string, key, def string) string {

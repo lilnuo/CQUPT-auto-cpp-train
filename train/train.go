@@ -694,7 +694,7 @@ func solveCode(ctx context.Context) (score int, finished bool, err error) {
 		return 0, false, fmt.Errorf("获取题目失败: %w", err)
 	}
 
-	answer, err := ai.Answer(question)
+	answer, err := ai.AnswerContext(mainCtx, question)
 	if err != nil {
 		return 0, false, fmt.Errorf("答案生成失败: %w", err)
 	}
@@ -831,7 +831,7 @@ type quizItem struct {
 }
 
 // genQuizAnswers 生成某道题的答案；try > 1 时带上重答提醒与上次未达标答案。
-func genQuizAnswers(it quizItem, try int, prevAnswers []string) ([]string, error) {
+func genQuizAnswers(ctx context.Context, it quizItem, try int, prevAnswers []string) ([]string, error) {
 	var hints []string
 	if try > 1 {
 		hints = append(hints, ai.Prompts.ReanswerSuffix)
@@ -841,13 +841,13 @@ func genQuizAnswers(it quizItem, try int, prevAnswers []string) ([]string, error
 		}
 	}
 	if it.N == 1 {
-		letter, err := ai.AnswerChoice(it.Text, hints...)
+		letter, err := ai.AnswerChoiceContext(ctx, it.Text, hints...)
 		if err != nil {
 			return nil, err
 		}
 		return []string{letter}, nil
 	}
-	return ai.AnswerMulti(it.Text, it.N, hints...)
+	return ai.AnswerMultiContext(ctx, it.Text, it.N, hints...)
 }
 
 // solveQuizItem 作答单道题，含"提交后回读得分 → 不达标则重答"的闭环。
@@ -882,7 +882,7 @@ func solveQuizItem(ctx context.Context, it quizItem) float64 {
 		tries = try
 		before := readTotalScore(ctx)
 
-		answers, err := genQuizAnswers(it, try, lastAnswers)
+		answers, err := genQuizAnswers(ctx, it, try, lastAnswers)
 		if err != nil {
 			slog.Error("生成答案失败", "pid", it.Pid, "err", err)
 			earlyReason = "生成答案失败：" + err.Error()

@@ -51,8 +51,17 @@ func InitAI() error {
 // 底层调用
 // ============================================================================
 
-// generate 发起一次对话补全。所有能力都走这里，便于统一日志与错误处理。
-func generate(sys, user string) (string, error) {
+// generate 发起一次对话补全。所有能力都走这里，便于统一日志、超时与取消信号透传。
+//
+// 必须接收上游 ctx：当服务端 worker 触发任务总超时或丢锁主动 cancel 时，
+// 正在进行的模型请求能立刻被中断，而不是硬等满 90 秒 DefaultTimeout。
+func generate(ctx context.Context, sys, user string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if ChatModel == nil {
 		return "", fmt.Errorf("AI 未初始化（请先调用 InitAI）")
 	}
@@ -60,9 +69,9 @@ func generate(sys, user string) (string, error) {
 		schema.SystemMessage(sys),
 		{Role: schema.User, Content: user},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
-	res, err := ChatModel.Generate(ctx, msgs)
+	res, err := ChatModel.Generate(callCtx, msgs)
 	if err != nil {
 		slog.Error("模型调用失败", "err", err)
 		return "", err
@@ -131,7 +140,12 @@ func SplitNonEmptyLines(s string) []string {
 // Answer 整段编程题：输入题干，返回可提交的代码（已去围栏）。
 // 本题型对应站点上的 Monaco 编辑器题。
 func Answer(question string, extra ...string) (string, error) {
-	content, err := generate(withRetryHint(Prompts.Code, extra...), question)
+	return AnswerContext(context.Background(), question, extra...)
+}
+
+// AnswerContext 是 Answer 的可取消版本。
+func AnswerContext(ctx context.Context, question string, extra ...string) (string, error) {
+	content, err := generate(ctx, withRetryHint(Prompts.Code, extra...), question)
 	if err != nil {
 		return "", err
 	}
@@ -140,7 +154,12 @@ func Answer(question string, extra ...string) (string, error) {
 
 // AnswerChoice 单选题：从题干（含选项）生成一个选项字母。
 func AnswerChoice(question string, extra ...string) (string, error) {
-	content, err := generate(withRetryHint(Prompts.AnswerChoice, extra...), question)
+	return AnswerChoiceContext(context.Background(), question, extra...)
+}
+
+// AnswerChoiceContext 是 AnswerChoice 的可取消版本。
+func AnswerChoiceContext(ctx context.Context, question string, extra ...string) (string, error) {
+	content, err := generate(ctx, withRetryHint(Prompts.AnswerChoice, extra...), question)
 	if err != nil {
 		return "", err
 	}
@@ -154,8 +173,13 @@ func AnswerChoice(question string, extra ...string) (string, error) {
 // AnswerMulti 多空题：题干含 n 个空，返回 n 个答案（按空顺序）。
 // 选择题的空填选项字母（多选连写如 "ABD"）；填空题的空填原文内容。
 func AnswerMulti(question string, n int, extra ...string) ([]string, error) {
+	return AnswerMultiContext(context.Background(), question, n, extra...)
+}
+
+// AnswerMultiContext 是 AnswerMulti 的可取消版本。
+func AnswerMultiContext(ctx context.Context, question string, n int, extra ...string) ([]string, error) {
 	sys := fmt.Sprintf(Prompts.AnswerMulti, n, n)
-	content, err := generate(withRetryHint(sys, extra...), question)
+	content, err := generate(ctx, withRetryHint(sys, extra...), question)
 	if err != nil {
 		return nil, err
 	}
@@ -169,8 +193,13 @@ func AnswerMulti(question string, n int, extra ...string) ([]string, error) {
 // AnswerBlanks 逐空填空（程序片段题的 textarea 版本）：
 // 题干里有 n 个空，返回 n 行答案，每行只填该空本身的内容。
 func AnswerBlanks(body string, n int, extra ...string) ([]string, error) {
+	return AnswerBlanksContext(context.Background(), body, n, extra...)
+}
+
+// AnswerBlanksContext 是 AnswerBlanks 的可取消版本。
+func AnswerBlanksContext(ctx context.Context, body string, n int, extra ...string) ([]string, error) {
 	sys := fmt.Sprintf(Prompts.ProgapBlanks, n, n, n)
-	content, err := generate(withRetryHint(sys, extra...), body)
+	content, err := generate(ctx, withRetryHint(sys, extra...), body)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +212,12 @@ func AnswerBlanks(body string, n int, extra ...string) ([]string, error) {
 
 // AnswerCode 程序片段题的"整段代码"版本：返回补全后的完整代码。
 func AnswerCode(body string, extra ...string) (string, error) {
-	content, err := generate(withRetryHint(Prompts.ProgapCode, extra...), body)
+	return AnswerCodeContext(context.Background(), body, extra...)
+}
+
+// AnswerCodeContext 是 AnswerCode 的可取消版本。
+func AnswerCodeContext(ctx context.Context, body string, extra ...string) (string, error) {
+	content, err := generate(ctx, withRetryHint(Prompts.ProgapCode, extra...), body)
 	if err != nil {
 		return "", err
 	}
